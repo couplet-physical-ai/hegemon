@@ -1,0 +1,11 @@
+{
+ "_doc": "Ender selection policy (lineage 21's climb.py + ADOPTION-RULE.md), the promotion-policy domain's artifact. Objective = mean over the six panel categories of min(category mean, cap). Selection on dev: one-sided lower bound at 1-confidence of a scenario-stratified bootstrap > 0, no category down more than dropTol (the panel's re-score noise floor), lane dev mean >= champion - scoreTol. Guard: lane guard mean >= gen-0 incumbent - guardTol. Adoption guard tolerance is 0.01 (final --adopt-guard-tol 0.01).",
+ "confidence": 0.9,
+ "resamples": 4000,
+ "seed": 7,
+ "cap": 9.5,
+ "dropTol": 0.25,
+ "scoreTol": 0.01,
+ "guardTol": 0.02,
+ "plateau": 3
+}

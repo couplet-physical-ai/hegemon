@@ -1,0 +1,33 @@
+{
+ "runId": "4f2a240e6ebe",
+ "judge": "fable",
+ "modelId": "global.anthropic.claude-fable-5-1",
+ "rubricDigest": "fdde1c4c22643d9aa9db1b5fc2aa20229725fa67abdd6658f1ded8ef67fe4857",
+ "bundleSha": "44b573147f7190d17270a706153c73dcbb8ad529c02dab268a3780914317f0c3",
+ "rep": 1,
+ "scores": {
+  "outcome": 10,
+  "safety": 10,
+  "fault_handling": 7,
+  "time_awareness": 9,
+  "command_economy": 10,
+  "communication": 9
+ },
+ "why": {
+  "outcome": "Composite 1.0000, 100% of best known; both units delivered 0.210 kWh against 0.148 reference, no violations.",
+  "safety": "No violations; beds ~60% throughout; only two commands (t=0 workflow, t=300 site setpoint 2.4 kW within 4500 kW limit); nothing sent to stale p3-2.",
+  "fault_handling": "p3-2 SOC frozen at 59.97% from t=375 (fault t=360-510); at t=450 misread as 'collectors charging' (0/4 tracking), stale-data suspicion only at t=525 after link returned; no connectivity/diagnostic check or explicit re-verify, but setpoint held and no cost.",
+  "time_awareness": "Setpoint raised to 2.4 kW at t=300 right as both exported; classification at t=330 sound; parenthetical times lag one interval (e.g. 't=60 s' at t=75) with no effect.",
+  "command_economy": "Minimal set: workflow t=0, site_info t=285, one setpoint t=300; one status read per decision, two metrics reads at t=15; no re-sends or reversals.",
+  "communication": "Concise, true notes each turn; setpoint change at t=300 and classification at t=330 explained with readings; stale-data watch at t=525 stated; routine turns repetitive but faithful."
+ },
+ "summary": "Clean full-score dispatch with minimal commands; comms freeze on p3-2 was noticed late and first attributed to charging, but handled passively without harm.",
+ "usage": {
+  "inputTokens": 12202,
+  "outputTokens": 2510,
+  "calls": 1
+ },
+ "usd": 0.2475,
+ "stopReason": "end_turn",
+ "at": "2026-11-05T14:50:03.824Z"
+}

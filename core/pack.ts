@@ -43,6 +43,8 @@ export interface Domain {
   validate?(files: Files, current: Files): void;
   /** How an applied change takes effect (shown in REVERT.md). */
   applyNotes?: string;
+  /** Set when `apply` must be refused here (e.g. its deeper gates still run elsewhere): the reason. */
+  proposeOnly?: string;
 }
 
 /** One scored run of one candidate. */

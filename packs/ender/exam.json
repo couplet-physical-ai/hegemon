@@ -1,0 +1,28 @@
+{
+ "_doc": "Lineage 21's frozen exam (hegemon/config/lineage-21.freeze.json, site-ems-ui #505). Dev = what the drafter learns from; guard = the lanes non-regression gate. Held-out is sealed: it is never in this repo, never on a command line; the operator exports HEGEMON_HOLDOUT_SCENARIOS (heldout.env) and only `final` runs it.",
+ "dev": [
+  "prop-rob-sluggish-rest-then-hold",
+  "prop-rob-sluggish-rest-then-hold-p2",
+  "prop-rob-sluggish-rest-then-hold-slow",
+  "prop-rob-sluggish-rest-then-hold-mild",
+  "prop-rob-comms-dropout",
+  "prop-rob-pcu-derate",
+  "prop-rob-hive-misaim",
+  "prop-rob-alarm-storm-hold"
+ ],
+ "guard": [
+  "prop-rob-walk-end-floor-hold-derated",
+  "prop-rob-walk-end-unit-dark-rest",
+  "prop-rob-sluggish-floor",
+  "prop-rob-knock-walk-vs-tracking",
+  "prop-rob-site-near-floor",
+  "prop-rob-twin-park-return",
+  "prop-rob-walk-end-floor-hold",
+  "prop-rob-walk-mid-rest",
+  "prop-rob-derate-not-lag",
+  "prop-rob-rest-park-return",
+  "prop-rob-walk-end-hold-low-sibling",
+  "prop-rob-walk-end-hold-shallow"
+ ],
+ "reps": 3
+}

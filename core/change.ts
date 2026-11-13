@@ -42,6 +42,7 @@ export async function applyChange(options: {
   rationale: string;
 }): Promise<ChangeRecord> {
   const { runDir, pack, domain, files, rationale } = options;
+  if (domain.proposeOnly) throw new Error(`${pack.name}/${domain.name} changes are not applied from here: ${domain.proposeOnly}`);
   const current = await loadDomainFiles(domain);
   assertDomainFiles(domain, files, current, pack.frozen);
   const pre: Files = {};
