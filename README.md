@@ -48,6 +48,13 @@ node core/cli.ts ledger --out .runs/<name>; node core/cli.ts spend --out .runs/<
 The default drafter is Bedrock (`AWS_REGION`, default `us-east-1`). For an offline smoke run,
 pass `--drafter scripted`, which uses the pack's `scriptedDraft`.
 
+## Packs
+
+| pack | what it improves | evaluator | run |
+|---|---|---|---|
+| [ender](packs/ender/README.md) | Ender's prompts (plant-agent), plus 6 exam domains | LOCAL lanes + the frozen rubric panel | `packs/ender/parity/parity.sh` (dry), then `run --pack packs/ender --domain harness` |
+| [dodo](packs/dodo/README.md) | robot training data entropy, training recipe, chaos bench | arch-bench `gen-data` / `train` / `bench` CLIs ([CONTRACT](packs/dodo/CONTRACT.md)); a fake today | `run --pack packs/dodo --domain entropy --drafter scripted` |
+
 ## Add a pack
 
 Create `packs/<name>/pack.ts` that default-exports a function returning a `Pack`
