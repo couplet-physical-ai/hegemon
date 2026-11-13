@@ -302,20 +302,19 @@ export async function evaluateDodo(shell: Shell, req: EvaluateRequest): Promise<
   const hasRecipe = existsSync(recipe);
   const dataKey = digest(await readFile(config, "utf8"));
   const gen = await cached(join(cache, `data-${dataKey}.json`), () =>
-    callCli(shell, ["gen-data", "--config", config, "--out", join(cache, `data-${dataKey}`)]),
+    callCli(shell, ["gen-data", "--config", config]),
   );
   const data = needString(gen.out, "data", "dodo gen-data");
   const trainKey = digest(`${data}\0${hasRecipe ? await readFile(recipe, "utf8") : "(no recipe)"}`);
   const trained = await cached(join(cache, `train-${trainKey}.json`), () =>
-    callCli(shell, ["train", "--data", data, ...(hasRecipe ? ["--recipe", recipe] : []), "--out", join(cache, `train-${trainKey}`)]),
+    callCli(shell, ["train", "--data", data, ...(hasRecipe ? ["--recipe", recipe] : [])]),
   );
   const policy = needString(trained.out, "policy", "dodo train");
   const chaos = resolve(shell.labDir, CHAOS_DIR);
   const withChaos = req.split === "dev" && chaosIds(shell.labDir).length > 0;
   const out = await callCli(shell, [
-    "bench", "--policy", policy, "--split", req.split, "--reps", String(req.reps),
+    "bench", "--policy", policy, "--split", req.split,
     ...(withChaos ? ["--scenarios", chaos] : []),
-    "--out", join(cache, `bench-${req.tag}`),
   ]);
   const runs = mapBench(out, req);
   const upstream = (gen.fresh ? usdOf(gen.out, "dodo gen-data") : 0) + (trained.fresh ? usdOf(trained.out, "dodo train") : 0);

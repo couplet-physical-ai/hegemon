@@ -135,14 +135,13 @@ blur, noise, occlusion, drops`, `success {metric: success | success_gt | success
 
 ## Proposed additions (needed from the arch-bench pipeline)
 
-All optional: without them the three agreed calls above still work, and the pipeline uses its defaults. The
-adapter passes the ones marked "always"; a pipeline that rejects an unknown flag fails loudly (exit 2).
+Without them the three agreed calls above still work. The adapter always passes `bench --split`, so that one
+is required; the rest are used only when their domain is. A pipeline that rejects an unknown flag fails loudly
+(exit 2).
 
 | addition | used | why |
 |---|---|---|
-| `gen-data --out <dir>`, `train --out <dir>`, `bench --out <dir>` | always | write local artifacts (manifests, bench JSON, episode videos index) under Hegemon's run dir instead of a temp dir |
-| `bench --split dev\|guard\|heldout` (default dev) | always | run one exam split; `heldout` only under Hegemon's `final` |
-| `bench --reps <n>` (default 3) | always | repetitions per scenario (`exam.json` reps) |
+| `bench --split dev\|guard\|heldout` (default dev) | always | run one exam split; `heldout` only under Hegemon's `final`. Reps per scenario = the pipeline's default, which must equal `exam.json` reps (3) |
 | `train --recipe <train.json>` | when the lab has `learning/arch/config/train.json` (or a recipe candidate brings one) | the training-recipe domain; without it `train` uses its built-in recipe |
 | `bench --scenarios <dir>` | dev only, when `learning/arch/bench/chaos/` has `chaos-*.json` | additive chaos scenarios (benchmark domain), run as `chaos/<id>` in dev |
 | `learning/arch/config/train.json` | read by `train --recipe` | the recipe file, schema above |
@@ -152,7 +151,8 @@ adapter passes the ones marked "always"; a pipeline that rejects an unknown flag
 
 ## The fake
 
-`packs/dodo/fake/` implements all of the above (including the proposed additions) with stdlib Python, no GPU, no
+`packs/dodo/fake/` implements all of the above (including the proposed additions, plus optional `--out <dir>`
+on every call and `bench --reps`) with stdlib Python, no GPU, no
 AWS, usd = 0. Its success model is a toy: entropy that covers a lab-variation axis protects the conditions that
 stress it, too much entropy dilutes training and costs nominal success, the recipe matters a little. It reads
 only `file://` URIs and writes only under `--out` (or a fresh temp dir).

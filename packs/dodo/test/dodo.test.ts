@@ -196,7 +196,7 @@ else:
     expect(calls.map((c) => c[0])).toEqual(["gen-data", "train", "bench", "bench"]);
     expect(calls[0][calls[0].indexOf("--config") + 1]).toBe(join(lab, RANDOMIZATION));
     expect(calls[1]).toContain("--recipe");
-    expect(calls[2].slice(calls[2].indexOf("--split"), calls[2].indexOf("--split") + 4)).toEqual(["--split", "dev", "--reps", "3"]);
+    expect(calls[2]).toEqual(["bench", "--policy", calls[2][2], "--split", "dev"]);
     expect(dev.map((r) => r.metrics?.usd)).toEqual([5.5, 0.5]);
     expect(guard.map((r) => r.metrics?.usd)).toEqual([0.5, 0.5]);
     const fresh = { ...base, runDir: await mkdtemp(join(tmpdir(), "dodo-run-")), split: "dev", scenarios: ["P4a/nominal"], tag: "t" } as EvaluateRequest;

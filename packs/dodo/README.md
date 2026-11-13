@@ -22,6 +22,9 @@ node core/cli.ts run --pack packs/dodo --domain entropy --out .runs/dodo-smoke -
 npx vitest run packs/dodo
 ```
 
+With `--drafter bedrock` (Opus 5.5, effort high), one entropy candidate costs about $0.06 in drafter tokens
+(measured 2026-11-13); the fake evaluator is free.
+
 ## The real pipeline
 
 ```bash
@@ -30,8 +33,8 @@ DODO_PYTHON=/path/to/venv/bin/python     # default python3
 ```
 
 The pack calls `python -m learning.arch.cli gen-data | train | bench` there (cwd = the lab dir) and edits only the
-domain artifacts. It needs the proposed additions in CONTRACT.md (`--out`, `bench --split/--reps`, and for the
-recipe / benchmark domains `train --recipe`, `bench --scenarios`). Today the real `randomization.json` has only
+domain artifacts. It needs one proposed addition from CONTRACT.md, `bench --split dev|guard|heldout`. The
+recipe and benchmark domains also need `train --recipe` and `bench --scenarios`. Today the real `randomization.json` has only
 `video_aug`, so the entropy domain edits just that block until `sim_dr` lands.
 
 **Cost:** real runs spend AWS GPU on every `gen-data`, `train` and `bench`. Never run against the real pipeline
