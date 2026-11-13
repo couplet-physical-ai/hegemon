@@ -86,6 +86,8 @@ describe("change bundles + revert", () => {
     await mkdir(join(pack.root, "bench"), { recursive: true });
     await writeFile(join(pack.root, "bench/prop-a.toml"), "a\n");
     await expect(applyChange({ runDir: outDir, pack, domain: pack.domains[1], files: { "prop-a.toml": "b\n" }, rationale: "r" })).rejects.toThrow(/additive-only/);
+    const gated = { ...pack.domains[1], proposeOnly: "its gates run in site-ems-ui" };
+    await expect(applyChange({ runDir: outDir, pack, domain: gated, files: { "prop-z.toml": "z\n" }, rationale: "r" })).rejects.toThrow(/gates run in site-ems-ui/);
   });
 });
 

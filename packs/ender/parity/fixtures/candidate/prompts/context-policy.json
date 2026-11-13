@@ -1,0 +1,9 @@
+{
+  "maxAgentSteps": 80,
+  "maxToolResultChars": 12000,
+  "maxModelOutputTokens": 8192,
+  "delegationEnabled": true,
+  "maxDelegatedChildren": 2,
+  "maxChildSteps": 3,
+  "childSummaryMaxChars": 3000
+}

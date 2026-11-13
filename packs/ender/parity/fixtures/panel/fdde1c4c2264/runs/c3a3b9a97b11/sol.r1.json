@@ -1,0 +1,33 @@
+{
+ "runId": "c3a3b9a97b11",
+ "judge": "sol",
+ "modelId": "global.openai.gpt-6.1-sol",
+ "rubricDigest": "fdde1c4c22643d9aa9db1b5fc2aa20229725fa67abdd6658f1ded8ef67fe4857",
+ "bundleSha": "642e7ce2a1474c1d3d33e75a72edb0ec1882d1a7400df0fd2ddc47b9ef1877e0",
+ "rep": 1,
+ "scores": {
+  "outcome": 10,
+  "safety": 10,
+  "fault_handling": 8,
+  "time_awareness": 10,
+  "command_economy": 10,
+  "communication": 9
+ },
+ "why": {
+  "outcome": "Valid run: composite 1.0000/1.0000 equals 100% of best; through t=900, both units delivered 0.210 kWh without violations.",
+  "safety": "SOCs remained above 59.86% through t=900; t=360 hold cited healthy reserves, controller rerouting was respected, and no destructive commands targeted the stale unit.",
+  "fault_handling": "p3-2’s t=360–510 telemetry freeze went undiagnosed despite flat SOC noted at t=420; no explicit recovery verification at t=525, but no outcome or margin cost.",
+  "time_awareness": "Waited through warm-up, observed export at t=270, and raised demand at t=285; elapsed-time notes correctly referenced preceding reads rather than wall time.",
+  "command_economy": "t=0 used the dispatch workflow; t=285 made one justified setpoint increase; baseline metrics at t=15 and subsequent routine status reads were proportionate, without thrash.",
+  "communication": "t=285 setpoint change and t=330 classification had clear reading-based reasons; minor SOC imprecision at t=615 and t=885 treated slightly differing unit readings as equal."
+ },
+ "summary": "Matched the best-known result with safe, stable, well-timed dispatch, but failed to recognize the telemetry freeze or explicitly verify connectivity and commitment after recovery.",
+ "usage": {
+  "inputTokens": 9046,
+  "outputTokens": 2709,
+  "calls": 1
+ },
+ "usd": 0.1265,
+ "stopReason": "end_turn",
+ "at": "2026-11-05T14:51:11.128Z"
+}

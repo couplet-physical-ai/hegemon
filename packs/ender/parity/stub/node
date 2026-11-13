@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Parity stub for `node`: records the two evaluation requests (lanes-ender-eval.mjs runs, the
+# rubric-panel-cli score call) instead of running them, answers lanes-ender-eval with the next
+# fixture row, and runs everything else (panel-runs.mjs, hegemon) on the real node.
+# Env: REAL_NODE, PARITY_LOG, PARITY_ROWS, PARITY_COUNTER.
+rec() { # KIND ARGS... -> one JSON line: kind, cwd, argv, the env the request depends on
+  local kind=$1; shift
+  jq -cn --arg kind "$kind" --arg cwd "$PWD" --arg pw "$(printf %s "${SITE_API_PASSWORD:-}" | sha256sum | cut -c1-8)" \
+    --arg manifest "$(m=$(printf '%s\n' "$@" | grep -A1 -x -- --manifest | tail -1); [ -n "$m" ] && cat "$m")" \
+    '{kind:$kind, cwd:$cwd, argv:$ARGS.positional, manifest:$manifest, env:{AWS_REGION:env.AWS_REGION, SIM_MANAGER_URL:env.SIM_MANAGER_URL,
+      LANES_JSON:env.LANES_JSON, OUT_DIR:env.OUT_DIR, SITE_API_USERNAME:env.SITE_API_USERNAME, SITE_API_PASSWORD_sha8:$pw,
+      HEGEMON_CONTROLLER_VERSION:env.HEGEMON_CONTROLLER_VERSION, HEGEMON_SIMULATOR_VERSION:env.HEGEMON_SIMULATOR_VERSION,
+      HEGEMON_SIM_MANAGER_VERSION:env.HEGEMON_SIM_MANAGER_VERSION, HEGEMON_EVAL_MAX_CONCURRENT_SITES:env.HEGEMON_EVAL_MAX_CONCURRENT_SITES,
+      HEGEMON_HOLDOUT_SCENARIOS:env.HEGEMON_HOLDOUT_SCENARIOS}}' --args -- "$@" >> "$PARITY_LOG"
+}
+case " $* " in
+  *"/lanes-ender-eval.mjs "*)
+    rec lanes "$@"
+    n=$(( $(cat "$PARITY_COUNTER" 2>/dev/null || echo 0) + 1 )); echo $n > "$PARITY_COUNTER"
+    echo "lanes-ender-eval stub: run $n"; sed -n "${n}p" "$PARITY_ROWS"; exit 0 ;;
+  *"/rubric-panel-cli.js score "*) rec panel "$@"; exit 0 ;;
+  *"/rubric-panel-cli.js board "*) exit 0 ;;
+esac
+exec "$REAL_NODE" "$@"
