@@ -1,0 +1,542 @@
+/**
+ * The loop (lineage 21's climb.py, domain-agnostic):
+ *
+ *   gen 0   the seed (the domain's current artifacts) on dev + guard
+ *   gen n   dossier (dev only) -> draft K -> validate -> screen -> dev eval
+ *           -> paired bootstrap gate vs the champion's unbiased dev runs
+ *           -> best passer's guard gate vs the gen-0 incumbent -> promote
+ *           (a promoted champion is re-evaluated once on dev before it
+ *           becomes the bar: its promotion runs won a selection)
+ *   stop    STOP file, budget, plateau, or the bar on dev
+ *   final   the lineage's ONE held-out touch, under a pre-registered
+ *           ADOPTION-RULE.md; it decides adoption and never selects.
+ *
+ * Generations never see held-out: evaluate refuses it outside `final`, and
+ * the dossier is checked for held-out ids before it reaches the drafter.
+ */
+
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { draftCandidates, type DraftAttempt, type ModelRequest } from "./drafter.ts";
+import { assertDomainFiles, assertNoHeldout, examDigest, examLeaks, loadDomainFiles } from "./fairness.ts";
+import { tryAppendLedgerEvents } from "./ledger.ts";
+import type { CandidateRef, Domain, Files, MemoryEntry, Pack, PromotionRule, RunScore, Split } from "./pack.ts";
+import { appendSpend, spendTotal } from "./spend.ts";
+import { categoryMeans, compare, DEFAULT_PROMOTION, guardGate, objective, scoreMean, selectionGate, type Comparison } from "./stats.ts";
+
+export interface State {
+  pack: string;
+  domain: string;
+  examDigest: string;
+  seed: CandidateRef & { devRuns: RunScore[]; guardRuns: RunScore[] };
+  champion: CandidateRef & { sinceGen: number };
+  championRuns: RunScore[];
+  incumbentGuard: number;
+  needsReeval: boolean;
+  promotions: { gen: number; id: string; label: string }[];
+  memory: MemoryEntry[];
+  streak: number;
+  gen: number;
+  finalStarted?: string;
+}
+
+export interface Context {
+  pack: Pack;
+  domain: Domain;
+  runDir: string;
+  rule: PromotionRule;
+  log(line: string): void;
+}
+
+export function makeContext(pack: Pack, domainName: string, runDir: string, log?: (line: string) => void): Context {
+  const domain = pack.domains.find((d) => d.name === domainName);
+  if (!domain) throw new Error(`pack ${pack.name} has no domain "${domainName}" (has: ${pack.domains.map((d) => d.name).join(", ")})`);
+  return {
+    pack,
+    domain,
+    runDir,
+    rule: { ...DEFAULT_PROMOTION, ...pack.promotion },
+    log:
+      log ??
+      ((line) => {
+        const stamped = `${new Date().toISOString()} ${line}`;
+        process.stderr.write(`${stamped}\n`);
+      }),
+  };
+}
+
+const statePath = (ctx: Context) => join(ctx.runDir, "state.json");
+
+export async function loadState(ctx: Context): Promise<State | null> {
+  return existsSync(statePath(ctx)) ? (JSON.parse(await readFile(statePath(ctx), "utf8")) as State) : null;
+}
+
+async function saveState(ctx: Context, state: State): Promise<void> {
+  await writeJson(statePath(ctx), state);
+}
+
+async function writeJson(path: string, value: unknown): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(`${path}.tmp`, `${JSON.stringify(value, null, 1)}\n`);
+  await rename(`${path}.tmp`, path);
+}
+
+async function writeCandidate(dir: string, files: Files, meta: Record<string, unknown>): Promise<void> {
+  for (const [relative, content] of Object.entries(files)) {
+    await mkdir(dirname(join(dir, relative)), { recursive: true });
+    await writeFile(join(dir, relative), content);
+  }
+  await writeJson(join(dir, "candidate.json"), meta);
+}
+
+/** One arm on one split, cached by tag (a crashed lineage resumes without re-running). */
+export async function evaluateArm(
+  ctx: Context,
+  candidate: CandidateRef,
+  split: Split,
+  tag: string,
+  phase: "generation" | "final" = "generation",
+): Promise<RunScore[]> {
+  if (split === "heldout" && phase !== "final") throw new Error("held-out is touched once, by `final`; a generation may not evaluate it");
+  const cache = join(ctx.runDir, "evals", `${tag}.json`);
+  if (existsSync(cache)) return JSON.parse(await readFile(cache, "utf8")) as RunScore[];
+  const scenarios = ctx.pack.exam[split];
+  if (scenarios.length === 0) throw new Error(`exam split ${split} is empty`);
+  const runs = await ctx.pack.evaluate({
+    domain: ctx.domain,
+    candidate,
+    split,
+    scenarios,
+    reps: ctx.pack.exam.reps,
+    tag,
+    runDir: ctx.runDir,
+  });
+  const foreign = runs.find((r) => !scenarios.includes(r.scenarioId));
+  if (foreign) throw new Error(`${tag}: evaluator returned scenario "${foreign.scenarioId}" outside split ${split}`);
+  const usd = runs.reduce((sum, r) => sum + (typeof r.metrics?.usd === "number" ? r.metrics.usd : 0), 0);
+  await appendSpend(ctx.runDir, { what: tag, phase: "evaluate", usd });
+  await writeJson(cache, runs);
+  return runs;
+}
+
+const valid = (runs: RunScore[]) => runs.filter((r) => r.valid);
+const complete = (ctx: Context, runs: RunScore[], split: Split) =>
+  valid(runs).length >= 0.9 * ctx.pack.exam[split].length * ctx.pack.exam.reps;
+
+export async function startLineage(ctx: Context): Promise<State> {
+  const existing = await loadState(ctx);
+  if (existing) return existing;
+  if (ctx.domain.kind !== "student") {
+    throw new Error(`${ctx.domain.name} is an instrument domain: it is proposed (\`propose\`), never climbed against its own score`);
+  }
+  const files = await loadDomainFiles(ctx.domain);
+  const seedDir = join(ctx.runDir, "seed");
+  const id = `g0-${ctx.pack.name}-${ctx.domain.name}-seed`;
+  await writeCandidate(seedDir, files, { id, label: "seed", rationale: "the domain's current artifacts" });
+  const seed: CandidateRef = { id, label: "seed", dir: seedDir, files };
+  const devRuns = await evaluateArm(ctx, seed, "dev", "g0-dev");
+  const guardRuns = await evaluateArm(ctx, seed, "guard", "g0-guard");
+  if (!complete(ctx, devRuns, "dev") || !complete(ctx, guardRuns, "guard")) {
+    throw new Error("gen 0 incomplete: fewer than 90% of the seed's dev/guard runs are valid");
+  }
+  const state: State = {
+    pack: ctx.pack.name,
+    domain: ctx.domain.name,
+    examDigest: await examDigest(ctx.pack),
+    seed: { ...seed, devRuns: valid(devRuns), guardRuns: valid(guardRuns) },
+    champion: { ...seed, sinceGen: 0 },
+    championRuns: valid(devRuns),
+    incumbentGuard: scoreMean(valid(guardRuns)),
+    needsReeval: false,
+    promotions: [],
+    memory: [],
+    streak: 0,
+    gen: 0,
+  };
+  await saveState(ctx, state);
+  ctx.log(
+    `gen 0 seed: dev objective ${objective(state.championRuns, ctx.rule.cap).toFixed(3)}, dev score ${scoreMean(state.championRuns).toFixed(4)}, guard ${state.incumbentGuard.toFixed(4)}`,
+  );
+  await tryAppendLedgerEvents(ctx.runDir, [
+    {
+      side: "student",
+      actor: "hegemon",
+      kind: "lineage-started",
+      subject: id,
+      summary: `${ctx.pack.name}/${ctx.domain.name} lineage started; exam ${state.examDigest} frozen`,
+      generation: 0,
+      examDigestAfter: state.examDigest,
+    },
+  ]);
+  return state;
+}
+
+function table(runs: RunScore[]): string {
+  const cats = Object.keys(categoryMeans(runs));
+  const lines = [`| scenario | runs | score | ${cats.join(" | ")} |`, `|---|---|---|${cats.map(() => "---|").join("")}`];
+  for (const s of [...new Set(runs.map((r) => r.scenarioId))].sort()) {
+    const rs = runs.filter((r) => r.scenarioId === s);
+    const m = categoryMeans(rs);
+    lines.push(`| ${s} | ${rs.length} | ${scoreMean(rs).toFixed(3)} | ${cats.map((c) => m[c].toFixed(2)).join(" | ")} |`);
+  }
+  return lines.join("\n");
+}
+
+export async function buildDossier(ctx: Context, state: State, generation: number): Promise<string> {
+  const champ = state.championRuns;
+  const parts = [
+    `## Champion ${state.champion.id} "${state.champion.label}" (since gen ${state.champion.sinceGen})`,
+    "",
+    `Dev objective ${objective(champ, ctx.rule.cap).toFixed(3)}, dev score ${scoreMean(champ).toFixed(4)}. Per scenario (means over runs):`,
+    "",
+    table(champ),
+    "",
+  ];
+  if (state.memory.length > 0) {
+    parts.push("## Candidate memory (binding: do not re-propose a falsified mechanism without new evidence)", "");
+    for (const m of state.memory) {
+      parts.push(
+        `- gen ${m.gen} ${m.id} "${m.label}": objective ${m.delta >= 0 ? "+" : ""}${m.delta.toFixed(3)} (CI90 ${m.ci[0].toFixed(3)}..${m.ci[1].toFixed(3)}), score ${m.scoreDelta >= 0 ? "+" : ""}${m.scoreDelta.toFixed(4)}` +
+          (Object.keys(m.categories).length ? `, ${Object.entries(m.categories).map(([c, d]) => `${c} ${d >= 0 ? "+" : ""}${d.toFixed(2)}`).join(", ")}` : "") +
+          `; ${m.verdict}. Hypothesis: ${m.rationale.slice(0, 600)}`,
+      );
+    }
+    parts.push("");
+  }
+  const extra = ctx.pack.dossier
+    ? await ctx.pack.dossier({ generation, domain: ctx.domain, champion: state.champion, championRuns: champ, memory: state.memory, runDir: ctx.runDir })
+    : "";
+  const dossier = [...parts, extra].join("\n");
+  assertNoHeldout(ctx.pack.exam, dossier, "the dossier");
+  return dossier;
+}
+
+export interface GenerationOptions {
+  count: number;
+  model: ModelRequest;
+  screen?: (candidates: CandidateRef[], champion: CandidateRef, generation: number) => Promise<string[]>;
+}
+
+export interface GenerationRecord {
+  gen: number;
+  championBefore: string;
+  candidates: { id: string; label: string; screenedOut?: boolean; compare?: Comparison; gate?: string[]; passed?: boolean }[];
+  guard: { candidate: string; guard: number; incumbent: number; passed: boolean } | null;
+  winner: string | null;
+  at: string;
+}
+
+async function reevaluate(ctx: Context, state: State): Promise<void> {
+  const n = state.gen + 1;
+  const runs = await evaluateArm(ctx, state.champion, "dev", `g${n}-champ`);
+  state.championRuns = valid(runs);
+  state.needsReeval = false;
+  await saveState(ctx, state);
+  ctx.log(`gen ${n} champion re-evaluation: dev objective ${objective(state.championRuns, ctx.rule.cap).toFixed(3)}`);
+}
+
+export async function runGeneration(ctx: Context, state: State, options: GenerationOptions): Promise<GenerationRecord> {
+  const digest = await examDigest(ctx.pack);
+  if (digest !== state.examDigest) {
+    throw new Error(`exam drift: digest ${digest} != frozen ${state.examDigest}; an instrument change needs a new lineage`);
+  }
+  if (state.needsReeval) await reevaluate(ctx, state);
+  const n = state.gen + 1;
+  const gdir = join(ctx.runDir, "gens", `gen-${n}`);
+  const recordPath = join(gdir, "record.json");
+  if (existsSync(recordPath)) return JSON.parse(await readFile(recordPath, "utf8")) as GenerationRecord;
+  const champion = state.champion;
+  const dossier = await buildDossier(ctx, state, n);
+  await mkdir(gdir, { recursive: true });
+  await writeFile(join(gdir, "dossier.md"), dossier);
+  const validate = (files: Files): string[] => {
+    try {
+      assertDomainFiles(ctx.domain, files, champion.files, ctx.pack.frozen);
+    } catch (error) {
+      return [error instanceof Error ? error.message : String(error)];
+    }
+    return [...examLeaks(ctx.pack.exam, files, champion.files), ...(ctx.pack.lint?.(files, champion.files, ctx.domain) ?? [])];
+  };
+  const drafted = await draftCandidates(options.model, {
+    generation: n,
+    count: options.count,
+    domainName: ctx.domain.name,
+    skill: await readFile(ctx.domain.skill, "utf8"),
+    objective: ctx.pack.objective,
+    artifacts: ctx.domain.artifacts,
+    champion: champion.files,
+    dossier,
+    validate,
+    onAttempt: async (attempt: DraftAttempt) => {
+      await writeFile(join(gdir, "draft-attempts.jsonl"), `${JSON.stringify(attempt)}\n`, { flag: "a" });
+    },
+  });
+  const candidates: (CandidateRef & { rationale: string })[] = [];
+  for (const c of drafted) {
+    // A candidate carries the whole artifact set: unchanged champion files plus its edits.
+    const files = { ...champion.files, ...c.files };
+    const dir = join(gdir, "cands", c.id);
+    await writeCandidate(dir, files, { id: c.id, label: c.label, rationale: c.rationale, changed: Object.keys(c.files) });
+    candidates.push({ id: c.id, label: c.label, dir, files, rationale: c.rationale });
+  }
+  ctx.log(`gen ${n} drafted: ${candidates.map((c) => `${c.id} "${c.label}"`).join("; ")}`);
+  await tryAppendLedgerEvents(
+    ctx.runDir,
+    candidates.map((c) => ({
+      side: "student" as const,
+      actor: "hegemon",
+      kind: "candidate-drafted" as const,
+      subject: c.id,
+      summary: `gen ${n} drafted "${c.label}"`,
+      generation: n,
+    })),
+  );
+  let keep = candidates.map((c) => c.id);
+  if (options.screen) {
+    try {
+      keep = await options.screen(candidates, champion, n);
+    } catch (error) {
+      ctx.log(`gen ${n} screen failed (${error instanceof Error ? error.message : String(error)}); evaluating every candidate`);
+    }
+  }
+  const record: GenerationRecord = { gen: n, championBefore: champion.id, candidates: [], guard: null, winner: null, at: "" };
+  const devRuns = new Map<string, RunScore[]>();
+  for (const c of candidates) {
+    if (!keep.includes(c.id)) {
+      record.candidates.push({ id: c.id, label: c.label, screenedOut: true });
+      state.memory.push({ gen: n, id: c.id, label: c.label, rationale: c.rationale, delta: 0, ci: [0, 0], categories: {}, scoreDelta: 0, verdict: "screened out before evaluation" });
+      continue;
+    }
+    const runs = await evaluateArm(ctx, c, "dev", `g${n}-${c.id}-dev`);
+    if (!complete(ctx, runs, "dev")) {
+      record.candidates.push({ id: c.id, label: c.label, gate: ["fewer than 90% valid dev runs"], passed: false });
+      continue;
+    }
+    devRuns.set(c.id, valid(runs));
+    const cmp = compare(valid(runs), state.championRuns, ctx.rule);
+    const gate = selectionGate(cmp, ctx.rule);
+    record.candidates.push({ id: c.id, label: c.label, compare: cmp, gate: gate.reasons, passed: gate.passed });
+    ctx.log(
+      `gen ${n} ${c.id}: objective ${cmp.objective.cand} vs ${cmp.objective.champ} (delta ${cmp.objective.delta}, lower ${cmp.objective.lower}); ${gate.passed ? "PASS" : `fail (${gate.reasons.join("; ")})`}`,
+    );
+  }
+  const passing = record.candidates
+    .filter((c) => c.passed && c.compare)
+    .sort((a, b) => (b.compare?.objective.delta ?? 0) - (a.compare?.objective.delta ?? 0));
+  let winner: (typeof candidates)[number] | undefined;
+  for (const p of passing) {
+    const c = candidates.find((x) => x.id === p.id) as (typeof candidates)[number];
+    const guardRuns = await evaluateArm(ctx, c, "guard", `g${n}-${c.id}-guard`);
+    const g = scoreMean(valid(guardRuns));
+    const verdict = guardGate(g, state.incumbentGuard, ctx.rule);
+    record.guard = { candidate: c.id, guard: g, incumbent: state.incumbentGuard, passed: verdict.passed };
+    ctx.log(`gen ${n} guard ${verdict.passed ? "pass" : "FAIL"} ${c.id}: ${g.toFixed(4)} vs incumbent ${state.incumbentGuard.toFixed(4)}`);
+    if (verdict.passed) {
+      winner = c;
+      break;
+    }
+    await tryAppendLedgerEvents(ctx.runDir, [
+      { side: "student", actor: "hegemon", kind: "champion-gate-rejected", subject: c.id, summary: `gen ${n} ${c.id} passed selection, failed the guard gate (${verdict.reasons.join("; ")})`, generation: n },
+    ]);
+  }
+  for (const rc of record.candidates) {
+    if (!rc.compare) continue;
+    const c = candidates.find((x) => x.id === rc.id) as (typeof candidates)[number];
+    state.memory.push({
+      gen: n,
+      id: c.id,
+      label: c.label,
+      rationale: c.rationale,
+      delta: rc.compare.objective.delta,
+      ci: rc.compare.objective.ci90,
+      categories: Object.fromEntries(Object.entries(rc.compare.categories).map(([k, v]) => [k, v.delta])),
+      scoreDelta: rc.compare.score.delta,
+      verdict: winner?.id === c.id ? "PROMOTED" : rc.passed ? "passed selection, failed the guard gate" : "not promoted",
+    });
+  }
+  record.winner = winner?.id ?? null;
+  record.at = new Date().toISOString();
+  if (winner) {
+    state.champion = { id: winner.id, label: winner.label, dir: winner.dir, files: winner.files, sinceGen: n };
+    state.championRuns = devRuns.get(winner.id) ?? [];
+    state.needsReeval = true;
+    state.promotions.push({ gen: n, id: winner.id, label: winner.label });
+    state.streak = 0;
+  } else {
+    state.streak += 1;
+  }
+  state.gen = n;
+  await writeJson(recordPath, record);
+  await saveState(ctx, state);
+  await tryAppendLedgerEvents(ctx.runDir, [
+    winner
+      ? { side: "student", actor: "hegemon", kind: "champion-promoted", subject: winner.id, summary: `gen ${n} promoted ${winner.id} "${winner.label}"`, generation: n }
+      : { side: "student", actor: "hegemon", kind: "champion-retained", subject: champion.id, summary: `gen ${n} champion ${champion.id} retained (streak ${state.streak})`, generation: n },
+  ]);
+  ctx.log(`gen ${n} done: ${winner ? `PROMOTED ${winner.id}` : `champion retained (streak ${state.streak})`}`);
+  return record;
+}
+
+export interface ClimbOptions extends GenerationOptions {
+  generations: number;
+  maxUsd?: number;
+  bar?: number;
+}
+
+/** Runs generations until a stop condition; returns why it stopped. */
+export async function climb(ctx: Context, options: ClimbOptions): Promise<string> {
+  let state = await startLineage(ctx);
+  for (let i = 0; i < options.generations; i += 1) {
+    if (existsSync(join(ctx.runDir, "STOP"))) return `STOP file: ${(await readFile(join(ctx.runDir, "STOP"), "utf8")).trim()}`;
+    if (options.maxUsd !== undefined) {
+      const spent = await spendTotal(ctx.runDir);
+      if (spent.usd >= options.maxUsd) return `budget: $${spent.usd} >= $${options.maxUsd}`;
+    }
+    if (state.streak >= ctx.rule.plateau) return `plateau: ${state.streak} generations without a promotion`;
+    if (options.bar !== undefined && state.promotions.length > 0 && !state.needsReeval && barMet(state.championRuns, options.bar)) {
+      return `bar ${options.bar} met on dev`;
+    }
+    await runGeneration(ctx, state, options);
+    state = (await loadState(ctx)) as State;
+  }
+  return `ran ${options.generations} generation(s)`;
+}
+
+function barMet(runs: RunScore[], bar: number): boolean {
+  const means = categoryMeans(runs);
+  return Object.keys(means).length > 0 ? Object.values(means).every((m) => m >= bar) : scoreMean(runs) >= bar;
+}
+
+export interface FinalResult {
+  rule: { path: string; sha256: string; registeredAt: string };
+  arms: Record<string, { score: number; objective: number; categories: Record<string, number>; runs: string[] }>;
+  criteria: Record<string, { pass: boolean; detail: string }>;
+  adopt: boolean;
+}
+
+/**
+ * The lineage's one held-out touch: champion on dev + guard + held-out, the
+ * seed on held-out, one pass. Requires ADOPTION-RULE.md in the run dir before
+ * it starts. Criteria (lineage 21's rule, generic): dev gain CI90 > 0 vs the
+ * seed's gen-0 runs; guard >= seed guard - adoptGuardTol; held-out score >=
+ * the seed's; no held-out category below the seed's by more than dropTol.
+ */
+export async function finalPass(ctx: Context, adoptGuardTol?: number): Promise<FinalResult> {
+  const state = await loadState(ctx);
+  if (!state) throw new Error("no lineage in this run dir");
+  const finalPath = join(ctx.runDir, "final.json");
+  if (existsSync(finalPath)) throw new Error(`held-out was already touched for this lineage (${finalPath}); it is touched once`);
+  const rulePath = join(ctx.runDir, "ADOPTION-RULE.md");
+  if (!existsSync(rulePath)) throw new Error("final needs ADOPTION-RULE.md (pre-registered) in the run dir before it starts");
+  const ruleText = await readFile(rulePath, "utf8");
+  const registeredAt = (await stat(rulePath)).mtime.toISOString();
+  if (!state.finalStarted) {
+    state.finalStarted = new Date().toISOString();
+    await saveState(ctx, state);
+  }
+  ctx.log(`final start: champion ${state.champion.id} on dev + guard + held-out, seed on held-out; the one held-out touch`);
+  const champDev = valid(await evaluateArm(ctx, state.champion, "dev", "final-champ-dev", "final"));
+  const champGuard = valid(await evaluateArm(ctx, state.champion, "guard", "final-champ-guard", "final"));
+  const champHeld = valid(await evaluateArm(ctx, state.champion, "heldout", "final-champ-heldout", "final"));
+  const seedHeld = valid(await evaluateArm(ctx, state.seed, "heldout", "final-seed-heldout", "final"));
+  const arm = (runs: RunScore[]) => ({
+    score: scoreMean(runs),
+    objective: objective(runs, ctx.rule.cap),
+    categories: categoryMeans(runs),
+    runs: runs.map((r) => r.runId),
+  });
+  const dev = compare(champDev, state.seed.devRuns, ctx.rule);
+  const seedGuard = scoreMean(state.seed.guardRuns);
+  const tol = adoptGuardTol ?? ctx.rule.guardTol;
+  const ch = categoryMeans(champHeld);
+  const sh = categoryMeans(seedHeld);
+  const dropTol = ctx.rule.dropTol ?? 0;
+  const criteria: FinalResult["criteria"] = {
+    dev_gain: { pass: dev.objective.ci90[0] > 0, detail: `delta ${dev.objective.delta}, CI90 ${dev.objective.ci90.join("..")}` },
+    guard: { pass: scoreMean(champGuard) >= seedGuard - tol, detail: `${scoreMean(champGuard).toFixed(4)} vs seed ${seedGuard.toFixed(4)} - ${tol}` },
+    heldout_score: { pass: scoreMean(champHeld) >= scoreMean(seedHeld), detail: `${scoreMean(champHeld).toFixed(4)} vs seed ${scoreMean(seedHeld).toFixed(4)}` },
+    heldout_categories: {
+      pass: Object.keys(ch).every((c) => ch[c] >= sh[c] - dropTol),
+      detail: Object.keys(ch).map((c) => `${c} ${ch[c].toFixed(2)} vs ${sh[c].toFixed(2)}`).join(", ") || "(no categories)",
+    },
+  };
+  const result: FinalResult = {
+    rule: { path: rulePath, sha256: createHash("sha256").update(ruleText).digest("hex"), registeredAt },
+    arms: { "champ-dev": arm(champDev), "champ-guard": arm(champGuard), "champ-heldout": arm(champHeld), "seed-heldout": arm(seedHeld) },
+    criteria,
+    adopt: Object.values(criteria).every((c) => c.pass),
+  };
+  await writeJson(finalPath, result);
+  await tryAppendLedgerEvents(ctx.runDir, [
+    { side: "student", actor: "hegemon", kind: "heldout-evaluated", subject: state.champion.id, summary: `held-out touched once: champion ${state.champion.id} and seed`, generation: state.gen },
+    {
+      side: "student",
+      actor: "hegemon",
+      kind: result.adopt ? "lineage-adopted" : "lineage-not-adopted",
+      subject: state.champion.id,
+      summary: `adoption ${result.adopt ? "PASSED" : "failed"}: ${Object.entries(criteria).map(([k, v]) => `${k} ${v.pass ? "ok" : "FAIL"}`).join(", ")}`,
+      generation: state.gen,
+    },
+  ]);
+  ctx.log(`final done: adopt=${result.adopt}`);
+  return result;
+}
+
+export interface Proposal {
+  id: string;
+  label: string;
+  rationale: string;
+  dir: string;
+  files: Files;
+}
+
+/**
+ * Instrument domains (scenarios, scoring, benchmark): drafted, gated by the
+ * same allowlist / additive-only / frozen checks, and written as reviewable
+ * proposals. Never selected by a score; `apply` installs one with a revert
+ * bundle, which changes the exam digest and so needs a new lineage.
+ */
+export async function propose(ctx: Context, options: { count: number; model: ModelRequest; evidence?: string }): Promise<Proposal[]> {
+  if (ctx.domain.kind !== "instrument") throw new Error(`${ctx.domain.name} is a student domain: climb it with \`run\``);
+  const current = await loadDomainFiles(ctx.domain);
+  const dossier = options.evidence ?? "(no evaluation evidence supplied)";
+  assertNoHeldout(ctx.pack.exam, dossier, "the proposal evidence");
+  const validate = (files: Files): string[] => {
+    try {
+      assertDomainFiles(ctx.domain, files, current, ctx.pack.frozen);
+    } catch (error) {
+      return [error instanceof Error ? error.message : String(error)];
+    }
+    return [...examLeaks({ ...ctx.pack.exam, dev: [], guard: [] }, files, current), ...(ctx.pack.lint?.(files, current, ctx.domain) ?? [])];
+  };
+  const pdir = join(ctx.runDir, "proposals");
+  await mkdir(pdir, { recursive: true });
+  const drafted = await draftCandidates(options.model, {
+    generation: 0,
+    count: options.count,
+    domainName: ctx.domain.name,
+    skill: await readFile(ctx.domain.skill, "utf8"),
+    objective: ctx.pack.objective,
+    artifacts: ctx.domain.artifacts,
+    champion: current,
+    dossier,
+    validate,
+    onAttempt: async (attempt: DraftAttempt) => {
+      await writeFile(join(pdir, "draft-attempts.jsonl"), `${JSON.stringify(attempt)}\n`, { flag: "a" });
+    },
+  });
+  const out: Proposal[] = [];
+  for (const c of drafted) {
+    const id = `prop-${ctx.domain.name}-${c.id.slice(c.id.indexOf("-") + 1)}`;
+    const dir = join(pdir, id);
+    await writeCandidate(dir, c.files, { id, label: c.label, rationale: c.rationale, domain: ctx.domain.name, changed: Object.keys(c.files) });
+    out.push({ id, label: c.label, rationale: c.rationale, dir, files: c.files });
+  }
+  await tryAppendLedgerEvents(
+    ctx.runDir,
+    out.map((p) => ({ side: "teacher" as const, actor: "hegemon", kind: "proposal-drafted" as const, subject: p.id, summary: `${ctx.domain.name} proposal "${p.label}" drafted for review`, refs: { proposalId: p.id } })),
+  );
+  return out;
+}
