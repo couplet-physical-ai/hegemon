@@ -1,0 +1,29 @@
+{
+  "name": "@exowatt/hegemon",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "bin": {
+    "hegemon": "./core/cli.ts"
+  },
+  "scripts": {
+    "hegemon": "node core/cli.ts",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@aws-sdk/client-bedrock-runtime": "^3.1088.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.1.1",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.12"
+  },
+  "overrides": {
+    "source-map-js": "1.2.2",
+    "vite": "8.1.6"
+  }
+}

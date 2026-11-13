@@ -1,3 +1,88 @@
 # Hegemon
 
-A self-improving agent that runs experiments on anything. Core loop and packs land via PRs.
+Hegemon is a self-improving agent that runs experiments on anything. You give it a mutable
+artifact (a prompt, a randomization config, a training recipe) and a way to score it. It
+drafts changes, scores them on a frozen exam, and keeps only the ones that clearly win.
+
+Each use case is a **pack** in `packs/`. Core never knows what a pack is about.
+
+```
+core/      the loop: drafter, screen, frozen exam, paired bootstrap gate, ledger, revert, spend
+packs/     one directory per use case (ender, dodo)
+test/      core tests (vitest)
+```
+
+## The loop
+
+1. **Gen 0**: score the domain's current artifacts (the seed) on the dev and guard scenarios.
+2. **Draft**: Claude Opus 5.5 reads the domain's `SKILL.md`, the pack objective and a dossier
+   built from dev runs only. It writes K candidates; each is checked against the allowlist,
+   the domain rules and an exam-leak lint, with at most 2 repair rounds.
+3. **Screen** (optional): a cheap check drops clear losers before full evaluation.
+4. **Select**: each candidate runs on dev. A paired bootstrap, stratified by scenario, must
+   put the gain's one-sided 90% lower bound above 0. No category may drop past its tolerance.
+5. **Guard**: the best passer must hold the guard scenarios against the gen-0 incumbent.
+   Then it is promoted and re-scored once on dev before it becomes the bar.
+6. **Stop**: on a `STOP` file, `--max-usd`, a plateau or the `--bar`.
+7. **Final**: held-out is touched once, under an `ADOPTION-RULE.md` written into the run dir
+   first. `final` decides whether to adopt the champion. It never picks one.
+
+There are two kinds of domain. A **student** domain is the thing being improved, and the loop
+climbs it. An **instrument** domain is the exam itself (scenarios, scoring, benchmark). It is
+only ever drafted as a proposal to review (`propose`). Once you `apply` it, the exam digest
+changes, and the next lineage starts from that new exam. Each applied change keeps a revert
+bundle (`revert`), and every event lands in `change-ledger.jsonl`.
+
+## Run it
+
+Node 22.18 or newer runs the TypeScript directly. There is no build step.
+
+```bash
+npm ci && npm test
+node core/cli.ts domains --pack packs/<pack>
+node core/cli.ts run --pack packs/<pack> --domain <domain> --out .runs/<name> --generations 1 --candidates 2
+node core/cli.ts final --pack packs/<pack> --domain <domain> --out .runs/<name>   # after ADOPTION-RULE.md
+node core/cli.ts ledger --out .runs/<name>; node core/cli.ts spend --out .runs/<name>
+```
+
+The default drafter is Bedrock (`AWS_REGION`, default `us-east-1`). For an offline smoke run,
+pass `--drafter scripted`, which uses the pack's `scriptedDraft`.
+
+## Add a pack
+
+Create `packs/<name>/pack.ts` that default-exports a function returning a `Pack`
+(`core/pack.ts`):
+
+```ts
+export default function pack(): Pack {
+  return {
+    name, dir,
+    domains: [{ name, kind: "student" | "instrument", skill: "<abs>/SKILL.md", root: "<abs dir>",
+                artifacts: ["config.json", "proposals/prop-*.toml"], additiveOnly?, validate? }],
+    exam: { dev: [...], guard: [...], heldout: [...], reps: 3 },
+    promotion: { cap?, dropTol?, scoreTol?, guardTol, ... },   // overrides core/stats.ts defaults
+    objective: "appended to every SKILL prompt",
+    async evaluate({ candidate, split, scenarios, reps, tag, runDir }) {
+      return [{ scenarioId, rep, runId, score, valid, categories?, metrics?: { usd } }];
+    },
+    dossier?, lint?, screen?, scriptedDraft?,
+  };
+}
+```
+
+Each domain gets one `SKILL.md`, written for the drafter: what the artifact is, which levers
+exist, what counts as cheating. Each pack gets a README that says how to run it, and tests in
+`packs/<name>/test/`.
+
+## Where this came from
+
+The core is the domain-agnostic part of `Exowatt-EMS/site-ems-ui/hegemon` (drafter, candidate
+screen, change ledger, revert bundles, token ledger). It is combined with the loop that
+lineage 21 actually ran (`climb.py`: panel fitness, paired stratified bootstrap, guard gate,
+one held-out touch).
+
+`site-ems-ui/hegemon` is untouched and still runs today's tooling. **Plan:** once the Ender pack
+has run one lineage from here, point site-ems-ui at this repo (the Ender pack plus
+`rubric-panel`) and delete its copy in one PR. Do not do that before then.
+
+Hard rules: [AGENTS.md](AGENTS.md).
