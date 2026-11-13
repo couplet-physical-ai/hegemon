@@ -1,0 +1,60 @@
+{
+ "video_aug": {
+  "_doc": "Training-time video augmentation for learned policies (learning/arch/train/train.py, robot-fzb). Per sample and per view, applied on the GPU after the resize to the training size, with probability p. brightness/contrast/saturation: multiplicative factor drawn from [1-x, 1+x]. shift_px: random translation (replicate pad + crop). noise_std: Gaussian pixel noise with sigma drawn from [0, noise_std] (0-1 scale). Eval frames are never augmented.",
+  "p": 0.8,
+  "brightness": 0.4,
+  "contrast": 0.3,
+  "saturation": 0.3,
+  "shift_px": 8,
+  "noise_std": 0.04
+ },
+ "sim_dr": {
+  "_doc": "Isaac Lab domain randomization for gen-data (FAKE seed for Hegemon smoke runs; the real blocks are owned by the isaaclab-data worker). Every range is [low, high], drawn uniformly per episode on training seeds only. Each sub-block models one source of real variation in the materials lab.",
+  "lighting": {
+   "_doc": "High-bay + fill lights. intensity: multiplier on nominal lux. color_temp_k: white balance in kelvin. glare_p: probability of a specular hot spot (sun through the roll-up door, polished crucible).",
+   "intensity": [
+    0.8,
+    1.2
+   ],
+   "color_temp_k": [
+    4500,
+    6000
+   ],
+   "glare_p": 0.1
+  },
+  "texture": {
+   "_doc": "swap_p: probability per episode of swapping bench, floor and crucible materials (stained alumina, scorched boats, a new bench mat).",
+   "swap_p": 0.2
+  },
+  "camera": {
+   "_doc": "Extrinsic jitter of the pole and wrist cameras per episode: someone bumped the mount. jitter_mm: translation, jitter_deg: rotation.",
+   "jitter_mm": 5,
+   "jitter_deg": 1.0
+  },
+  "distractors": {
+   "_doc": "count: [low, high] number of distractors per episode (people walking by, tools and bottles left on the bench).",
+   "count": [
+    0,
+    1
+   ]
+  },
+  "physics": {
+   "_doc": "Multipliers on nominal contact friction (worn or dusty gripper pads, a damp boat) and object mass (different balls and loads).",
+   "friction_scale": [
+    0.9,
+    1.1
+   ],
+   "mass_scale": [
+    0.95,
+    1.05
+   ]
+  },
+  "sensor": {
+   "_doc": "Camera stream faults. motion_blur_p: probability of blur from arm or base motion. noise_std: Gaussian pixel noise sigma (0-1 scale, low light). occlusion_p: probability an arm, cable or person blocks part of a view. frame_drop_p: per-frame probability a frame is dropped and the last one repeated.",
+   "motion_blur_p": 0.0,
+   "noise_std": 0.01,
+   "occlusion_p": 0.0,
+   "frame_drop_p": 0.0
+  }
+ }
+}

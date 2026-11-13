@@ -1,0 +1,12 @@
+{
+ "_doc": "Training recipe for train (FAKE seed for Hegemon smoke runs). policy: act | diffusion | groot-n1.7. lr: peak learning rate. batch: samples per step. epochs: passes over the data. chunk: action-chunk length in control steps (15 Hz). data_mix: sampling weights over data sources, summing to 1 (felipe_demos = teleop demos from the lab, sim = gen-data episodes).",
+ "policy": "act",
+ "lr": 0.0001,
+ "batch": 64,
+ "epochs": 200,
+ "chunk": 50,
+ "data_mix": {
+  "felipe_demos": 0.2,
+  "sim": 0.8
+ }
+}
