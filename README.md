@@ -1,3 +1,5 @@
+<img src="docs/logo.svg" alt="Hegemon" width="96" align="right">
+
 # Hegemon
 
 Hegemon is a self-improving agent that runs experiments on anything. You give it a mutable
