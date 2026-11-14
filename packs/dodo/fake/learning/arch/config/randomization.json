@@ -1,60 +1,152 @@
 {
- "video_aug": {
-  "_doc": "Training-time video augmentation for learned policies (learning/arch/train/train.py, robot-fzb). Per sample and per view, applied on the GPU after the resize to the training size, with probability p. brightness/contrast/saturation: multiplicative factor drawn from [1-x, 1+x]. shift_px: random translation (replicate pad + crop). noise_std: Gaussian pixel noise with sigma drawn from [0, noise_std] (0-1 scale). Eval frames are never augmented.",
-  "p": 0.8,
-  "brightness": 0.4,
-  "contrast": 0.3,
-  "saturation": 0.3,
-  "shift_px": 8,
-  "noise_std": 0.04
- },
- "sim_dr": {
-  "_doc": "Isaac Lab domain randomization for gen-data (FAKE seed for Hegemon smoke runs; the real blocks are owned by the isaaclab-data worker). Every range is [low, high], drawn uniformly per episode on training seeds only. Each sub-block models one source of real variation in the materials lab.",
-  "lighting": {
-   "_doc": "High-bay + fill lights. intensity: multiplier on nominal lux. color_temp_k: white balance in kelvin. glare_p: probability of a specular hot spot (sun through the roll-up door, polished crucible).",
-   "intensity": [
-    0.8,
-    1.2
-   ],
-   "color_temp_k": [
-    4500,
-    6000
-   ],
-   "glare_p": 0.1
+  "_doc": "ALL randomization + augmentation knobs for arch-bench (learning/arch/datagen reads ONLY this file for sim DR; trainers read video_augmentation). Defaults = Felipe's learning/data/randomize.py T1 ranges (realistic only, no physics limits). Edit freely; the bench hold-out (seeds >= holdout_min) is never generated.",
+  "version": 1,
+  "task": "T1",
+  "seeds": {
+    "train_start": 100000,
+    "holdout_min": 900000,
+    "_note": "episode seeds for this factory start at 100000 (Felipe's Isaac Sim episodes use 1000..; numbers never collide in practice, and the factory's scenes differ anyway); any seed >= holdout_min is REFUSED (bench hold-out, Felipe's frozen chaos 1f04642). Seeds < 1000 are dev seeds, never trained on."
   },
-  "texture": {
-   "_doc": "swap_p: probability per episode of swapping bench, floor and crucible materials (stained alumina, scorched boats, a new bench mat).",
-   "swap_p": 0.2
+  "sim": {
+    "level": 1,
+    "cart": {
+      "dx_m": 0.015,
+      "dy_m": 0.015,
+      "dyaw_deg": 1.5,
+      "_note": "cell rolled up by hand; applied as the inverse move of the dish/boat/ball relative to the cell"
+    },
+    "dish": {
+      "r_m": 0.012,
+      "yaw_deg": [
+        0,
+        360
+      ]
+    },
+    "boat": {
+      "dx_m": 0.01,
+      "dy_m": 0.004,
+      "dyaw_deg": 3.0
+    },
+    "ball": {
+      "r_on_dish_m": 0.026,
+      "any_orientation": true,
+      "mass_kg": [
+        0.0245,
+        0.0275
+      ],
+      "static_mu": [
+        0.31,
+        0.41
+      ],
+      "dynamic_over_static": 0.92
+    },
+    "light": {
+      "highbay_scale": [
+        0.6,
+        1.4
+      ],
+      "cct_k": [
+        4000,
+        6500
+      ]
+    },
+    "camera_jitter": {
+      "_note": "Praxis-calibrated views only (training seeds); the cell's own top/wrist cameras are not jittered (Felipe's rule)",
+      "praxis_top": {
+        "pos_sigma_m": 0.01,
+        "pos_max_m": 0.02,
+        "rot_sigma_deg": 1.0,
+        "rot_max_deg": 2.0
+      },
+      "praxis_wrist": {
+        "pos_sigma_m": 0.0015,
+        "pos_max_m": 0.003,
+        "rot_sigma_deg": 0.5,
+        "rot_max_deg": 1.0
+      }
+    },
+    "textures": {
+      "_note": "per-env albedo tint of the work surfaces the cameras see (render only)",
+      "enabled": true,
+      "tint": [
+        0.85,
+        1.15
+      ],
+      "materials": [
+        "bench_top",
+        "floor"
+      ]
+    },
+    "physics": {
+      "_note": "must match the lab stage (docs/README.md Physics); asserted at start",
+      "solver": "TGS",
+      "device": "cuda:0",
+      "hz": 240,
+      "ccd": true,
+      "stabilization": false,
+      "gpu_max_num_partitions": 32
+    }
   },
-  "camera": {
-   "_doc": "Extrinsic jitter of the pole and wrist cameras per episode: someone bumped the mount. jitter_mm: translation, jitter_deg: rotation.",
-   "jitter_mm": 5,
-   "jitter_deg": 1.0
+  "video_augmentation": {
+    "_note": "applied by TRAINERS on the fly (not baked into the videos); p = per-frame-sequence probability",
+    "color_jitter": {
+      "p": 0.8,
+      "brightness": 0.2,
+      "contrast": 0.2,
+      "saturation": 0.2,
+      "hue": 0.03
+    },
+    "blur": {
+      "p": 0.2,
+      "kernel": [
+        3,
+        5
+      ],
+      "sigma": [
+        0.1,
+        1.2
+      ]
+    },
+    "noise": {
+      "p": 0.3,
+      "gaussian_std": [
+        0.0,
+        0.02
+      ]
+    },
+    "crop": {
+      "p": 0.5,
+      "scale": [
+        0.9,
+        1.0
+      ],
+      "ratio": [
+        1.55,
+        1.65
+      ],
+      "_note": "random resized crop back to 416x260"
+    }
   },
-  "distractors": {
-   "_doc": "count: [low, high] number of distractors per episode (people walking by, tools and bottles left on the bench).",
-   "count": [
-    0,
-    1
-   ]
-  },
-  "physics": {
-   "_doc": "Multipliers on nominal contact friction (worn or dusty gripper pads, a damp boat) and object mass (different balls and loads).",
-   "friction_scale": [
-    0.9,
-    1.1
-   ],
-   "mass_scale": [
-    0.95,
-    1.05
-   ]
-  },
-  "sensor": {
-   "_doc": "Camera stream faults. motion_blur_p: probability of blur from arm or base motion. noise_std: Gaussian pixel noise sigma (0-1 scale, low light). occlusion_p: probability an arm, cable or person blocks part of a view. frame_drop_p: per-frame probability a frame is dropped and the last one repeated.",
-   "motion_blur_p": 0.0,
-   "noise_std": 0.01,
-   "occlusion_p": 0.0,
-   "frame_drop_p": 0.0
+  "gen": {
+    "num_envs": 128,
+    "env_spacing_m": 14.0,
+    "fps": 15,
+    "views": [
+      "top",
+      "wrist_l",
+      "wrist_r",
+      "praxis_top",
+      "praxis_wrist_l",
+      "praxis_wrist_r"
+    ],
+    "size": [
+      416,
+      260
+    ],
+    "crf": 18,
+    "max_episode_s": 40.0,
+    "rtx": "/rtx/sceneDb/ambientLightIntensity=0",
+    "_rtx_note": "carb settings on top of the stage's renderSettings: Isaac Lab's kit adds ambient light 1.0 that Felipe's Isaac Sim server does not (frame mean 178 vs 132 with it, 131 without)",
+    "plan_settle_s": 1.0
   }
- }
 }
