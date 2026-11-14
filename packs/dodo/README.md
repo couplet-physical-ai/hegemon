@@ -1,41 +1,53 @@
 # dodo pack
 
 OpenYAM arms + the R2-D2 mobile robot ("dodo") in Exowatt's materials lab. The pipeline is Isaac Lab sim data,
-then a post-trained policy (ACT / Diffusion Policy / GR00T N1.7), then Felipe's referee, all in AWS. Hegemon
-edits its configs so trained policies survive real-world variation.
+then a post-trained ACT policy, then Felipe's referee, all in AWS (arch-bench, `python -m learning.arch.cli`).
+Hegemon edits its configs so trained policies survive real-world variation.
 
 | domain | kind | edits |
 |---|---|---|
-| `entropy` | student | `learning/arch/config/randomization.json` (sim randomization + video augmentation) |
-| `training-recipe` | student | `learning/arch/config/train.json` (policy, lr, epochs, data mix) |
-| `benchmark` | instrument, additive | new `learning/arch/bench/chaos/chaos-*.json` scenarios (`propose` / `apply`) |
+| `entropy` | student | `sim` + `video_augmentation` of `learning/arch/config/randomization.json` |
+| `training-recipe` | student | `learning/arch/config/train.json` (ACT recipe overrides for `train --recipe`) |
+| `benchmark` | instrument, propose-only | new `chaos-*.json` proposals for Felipe (his chaos suite is frozen) |
 
-Score = real success when a real eval exists, else sim success. The exam is `exam.json` (dev / guard / held-out,
-3 reps). The CLI contract with the pipeline is [CONTRACT.md](CONTRACT.md), including the flags we need added.
+Score = bench success (`success / n`) per condition. The exam is `exam.json`: bench only runs hold-out seeds, so
+dev / guard / held-out split Felipe's frozen chaos conditions, and held-out conditions run only in `final`.
+The CLI mapping, the scorer files frozen into the exam digest and the pipeline's gaps are in
+[CONTRACT.md](CONTRACT.md).
 
 ## Smoke run (offline, free)
 
-The default lab dir is `packs/dodo/fake`: a deterministic stdlib-Python stand-in for the three CLIs (usd = 0).
+The default lab dir is `packs/dodo/fake`: a deterministic stdlib-Python stand-in with the real CLI (cost 0).
 
 ```bash
 node core/cli.ts run --pack packs/dodo --domain entropy --out .runs/dodo-smoke --generations 1 --candidates 2 --drafter scripted
 npx vitest run packs/dodo
 ```
 
-With `--drafter bedrock` (Opus 5.5, effort high), one entropy candidate costs about $0.06 in drafter tokens
-(measured 2026-11-13); the fake evaluator is free.
+## Dry run against the real pipeline (free)
+
+Validates the lab's randomization.json and the scripted drafts (and samples them with the real `dr.py`), then
+prints every command a lineage would run, through the real CLI's argparse with its GPU / AWS steps stubbed.
+It writes nothing to the lab.
+
+```bash
+DODO_LAB_DIR=~/src/physical-ai-lab DODO_PYTHON=~/src/physical-ai-lab/.venv/bin/python node packs/dodo/dryrun.ts
+```
 
 ## The real pipeline
 
 ```bash
-DODO_LAB_DIR=~/path/to/physical-ai-lab   # a checkout of branch arch-bench
-DODO_PYTHON=/path/to/venv/bin/python     # default python3
+git clone -b arch-bench git@github.com:Exowatt-ExoDyne/physical-ai-lab.git ~/src/physical-ai-lab   # Hegemon's own checkout
+export DODO_LAB_DIR=~/src/physical-ai-lab DODO_PYTHON=~/src/physical-ai-lab/.venv/bin/python
+export ARCH_ACT_BOX=<train + referee box alias>        # gen-data uses the ssh alias arch-bench-lab
+node core/cli.ts run --pack packs/dodo --domain entropy --out .runs/dodo-1 --generations 1 --candidates 2 --max-usd <cap>
+node core/cli.ts final --pack packs/dodo --domain entropy --out .runs/dodo-1
 ```
 
-The pack calls `python -m learning.arch.cli gen-data | train | bench` there (cwd = the lab dir) and edits only the
-domain artifacts. It needs one proposed addition from CONTRACT.md, `bench --split dev|guard|heldout`. The
-recipe and benchmark domains also need `train --recipe` and `bench --scenarios`. Today the real `randomization.json` has only
-`video_aug`, so the entropy domain edits just that block until `sim_dr` lands.
+Use a checkout of your own: `apply` writes the domain files there, bench writes `learning/arch/results/`, and
+the adapter swaps the candidate's randomization.json in for gen-data and train (restored after).
 
-**Cost:** real runs spend AWS GPU on every `gen-data`, `train` and `bench`. Never run against the real pipeline
-without an explicit go for that run, and always pass `--max-usd`. Never touch Felipe's code, boxes or Praxis.
+**Cost:** every `gen-data`, `train` and `bench` spends AWS GPU. A bench episode is ~9 min of box time at 2 lanes,
+so one candidate is roughly gen-data 0.5 h + train 1.3 h + dev bench (50 episodes) 7 h + guard (20) 3 h.
+Never run against the real pipeline without an explicit go for that run, and always pass `--max-usd` (it sees
+train's `cost_usd` only; gen-data and bench report no cost yet). Never touch Felipe's code, boxes or Praxis.

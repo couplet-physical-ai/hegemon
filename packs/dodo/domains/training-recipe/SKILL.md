@@ -1,41 +1,41 @@
 # Training-recipe domain: how the dodo policy is post-trained
 
 You are drafting a mutation of `learning/arch/config/train.json` in the arch-bench pipeline. It is the ONLY file
-this domain edits. `train --recipe` reads it to post-train a policy for the OpenYAM arms and the R2-D2 mobile
-robot from the generated sim data plus Felipe's teleop demos. The data itself (randomization.json) is fixed for
-this domain: you change how the policy learns from it, not what it sees.
+this domain edits. `train --recipe` merges it over the ACT recipe in `learning/arch/train/train.py` (`RECIPE`)
+to post-train the policy for task T1 (an OpenYAM arm moves the ball from the dish into the alumina boat) from
+the generated sim data. The data and its augmentation (randomization.json) are fixed for this domain: you
+change how the policy learns, not what it sees.
 
-The file keeps its 1-space JSON indent and may keep its `_doc` string. Unknown keys are rejected.
+The file is a JSON object of overrides and may keep its `_doc` string. A key left out keeps the trainer's
+default. Unknown keys are rejected.
 
-## The levers
+## The levers (trainer default in brackets)
 
-- `policy`: `act` (Action Chunking Transformer, small and fast), `diffusion` (Diffusion Policy, more
-  multimodal, slower to train and to run), `groot-n1.7` (NVIDIA GR00T N1.7 foundation model, post-trained; the
-  most expensive). A policy change is a big swing; make it only with evidence.
-- `lr` (0, 0.01]: peak learning rate. Too high is unstable; too low underfits the wider data.
-- `batch` integer [1, 1024]: samples per step. Larger batches want a higher lr.
-- `epochs` integer [1, 2000]: passes over the data. Wider randomization needs more passes to fit; too many
-  overfits the demos.
-- `chunk` integer [1, 200]: action-chunk length in 15 Hz control steps. Longer chunks are smoother but react
-  slower to a nudge or a slipping door.
-- `data_mix`: sampling weights over `felipe_demos` (real teleop demos from the lab: real look, real contact, few
-  of them) and `sim` (gen-data episodes: many, randomized, sim physics). Weights are in [0, 1] and sum to 1.
+- `steps` integer [5000, 200000] (40000): optimizer steps. Wider randomization needs more steps to fit; too
+  many overfits the demos.
+- `batch` integer [8, 256] (64): samples per step. Larger batches want a higher lr.
+- `lr` [1e-6, 1e-3] (5e-5): peak learning rate (linear warmup, cosine to 10 %). `lr_backbone` [0, 1e-4]
+  (1e-5): the image backbone's.
+- `weight_decay` [0, 0.1] (1e-4), `dropout` [0, 0.5] (0.1): regularization.
+- `warmup` integer [0, 10000] (500), below `steps`. `grad_clip` [0.1, 100] (10).
+- `chunk` integer [5, 100] (30): action-chunk length in 15 Hz control steps. Longer chunks are smoother but
+  react slower to a nudged ball.
+- `kl_weight` [0, 100] (10): ACT's CVAE KL weight.
 
-Real cost note: every evaluation of a recipe is a real training run on AWS GPU once the real pipeline is wired.
-Prefer changes with a clear mechanism over sweeps.
+Real cost note: every evaluation of a recipe is a real training run (about 1.3 GPU-hours at the default) plus a
+bench. Prefer changes with a clear mechanism over sweeps.
 
 ## Reading the dossier
 
-- Per-scenario dev success (`<task>/<condition>`). A recipe change tends to move every condition together; a
-  gain only on nominal often means more fitting to the demos, not more robustness.
-- When real evals exist, the "Sim vs real" `gap` (sim - real) is the target. More `felipe_demos` weight is the
-  usual lever for the gap; check it did not cost robustness on the perturbed conditions.
+- Per-scenario dev success (`T1/<condition>`). A recipe change tends to move every condition together; a gain
+  only on nominal often means more fitting to the demos, not more robustness.
+- When real evals exist, the "Sim vs real" `gap` (sim - real) is the target.
 - Candidate memory is binding: do not re-propose a falsified lever without new evidence.
 
 ## One hypothesis per candidate
 
 One mechanism per candidate ("the policy underfits the wider data: train 50% longer"), with the dev evidence in
-the rationale. Do not change lr, batch and epochs together unless the hypothesis is a single coupled one (e.g.
+the rationale. Do not change lr, batch and steps together unless the hypothesis is a single coupled one (e.g.
 linear lr scaling with batch).
 
 ## Fairness (hard rules)

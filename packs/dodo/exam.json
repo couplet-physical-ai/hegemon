@@ -1,7 +1,8 @@
 {
- "_doc": "The frozen exam. Ids are <bench task>/<condition>; they mirror the arch-bench pipeline's bench --split lists (CONTRACT.md). dev seeds 100000-199999, guard 200000-299999, held-out = seeds >= 900000 on Felipe's frozen chaos set. Applied benchmark proposals add chaos/<id> to dev.",
- "dev": ["P4a/nominal", "P4a/light_change", "P4a/camera_noise", "P4a/distractors_near", "P4b_A/nominal", "P4b_A/friction_low", "P4c/nominal", "P4c/camera_dropout"],
- "guard": ["P4a/cart_offset", "P4a/nudge_ball", "P4b_A/light_change", "P4b_A/door_slip", "P5/nominal", "P5/camera_noise"],
- "heldout": ["heldout/P4a/chaos", "heldout/P4b_A/chaos", "heldout/P4c/chaos", "heldout/P5/chaos", "heldout/LOOP/chaos"],
- "reps": 3
+ "_doc": "The frozen exam. Ids are <bench task>/<condition>: bench --tasks <task> --chaos <conditions> (nominal always runs). bench only runs Felipe's hold-out seeds (the first n of 900000..900049) under his frozen chaos suite (learning/chaos, 1f04642), so the splits partition the CONDITIONS: held-out conditions are never run before Hegemon's final. n = bench --n per split. reps = 1: bench returns one cell per condition.",
+ "dev": ["T1/nominal", "T1/camera_noise", "T1/friction_low", "T1/cart_offset", "T1/nudge_ball"],
+ "guard": ["T1/light_change", "T1/distractors_near"],
+ "heldout": ["T1/camera_dropout", "T1/different_ball", "T1/pose_far", "T1/nudge_boat", "T1/obstacle_mid_reach"],
+ "reps": 1,
+ "n": {"dev": 10, "guard": 10, "heldout": 20}
 }

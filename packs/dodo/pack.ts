@@ -1,35 +1,51 @@
 /**
  * The dodo pack: OpenYAM arms + the R2-D2 mobile robot in Exowatt's materials lab.
  *
- * Isaac Lab sim data -> post-train a policy -> Felipe's referee, through the
- * arch-bench pipeline's three CLIs (CONTRACT.md). Hegemon edits the configs
- * so trained policies survive real-world variation. Until the real pipeline
- * runs, DODO_LAB_DIR defaults to packs/dodo/fake, a deterministic stand-in.
+ * Isaac Lab sim data -> post-train an ACT policy -> Felipe's referee, through the
+ * arch-bench pipeline's CLI (`python -m learning.arch.cli gen-data | train | bench`,
+ * CONTRACT.md). Hegemon edits the configs so trained policies survive real-world
+ * variation. DODO_LAB_DIR defaults to packs/dodo/fake, a deterministic stand-in
+ * with the same CLI; point it at your own physical-ai-lab checkout to go real.
  */
 
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import { copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Domain, DraftedCandidate, EvaluateRequest, Exam, Files, Pack, RunScore } from "../../core/pack.ts";
+import { isDeepStrictEqual } from "node:util";
+import type { Domain, DraftedCandidate, EvaluateRequest, Exam, Files, Pack, RunScore, Split } from "../../core/pack.ts";
 
 const PACK_DIR = dirname(fileURLToPath(import.meta.url));
 export const RANDOMIZATION = "learning/arch/config/randomization.json";
 export const RECIPE = "learning/arch/config/train.json";
 export const CHAOS_DIR = "learning/arch/bench/chaos";
 export const HELDOUT_SEED = 900000;
-/** New chaos scenarios join dev, so their seeds stay in the dev range (CONTRACT.md). */
-export const DEV_SEEDS = [100000, 199999];
+
+/** What `bench` scores with (Felipe's referee, chaos suite, hold-out list, tabulation): part of the exam digest. */
+export const SCORER = [
+  "learning/arch/cli.py",
+  "learning/arch/train/run.py",
+  "learning/arch/train/batch_act.py",
+  "learning/arch/train/episode_act.py",
+  "learning/eval/plan.py",
+  "learning/eval/batch.py",
+  "learning/eval/episode.py",
+  "learning/eval/tasks.py",
+  "learning/eval/stats.py",
+  "learning/chaos/__init__.py",
+  "learning/data/randomize.py",
+  "learning/data/holdout/T1_P4a.json",
+];
 
 export const OBJECTIVE = `## Lineage objective (dodo)
 
-The goal is trained policies that survive real-world variation in the materials lab: the light, glare, crucible
-textures, bumped cameras, people walking by and worn grippers the robots actually meet. A change earns its place by
-making the policy more robust on conditions it was not tuned on, not by moving one number on one scenario.
-Today every score is sim success. When real-robot evals exist, the target metric is the sim-to-real gap
-(metrics.gap = sim - real): a sim gain that widens the gap is a loss.`;
+The goal is trained policies that survive real-world variation in the materials lab: the light, glare, surface
+textures, bumped cameras, carts parked off their mark, different balls and slippery contact the robots actually
+meet. A change earns its place by making the policy more robust on conditions it was not tuned on, not by moving
+one number on one scenario. Today every score is sim success on Felipe's referee. When real-robot evals exist,
+the target metric is the sim-to-real gap (metrics.gap = sim - real): a sim gain that widens the gap is a loss.`;
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -57,24 +73,65 @@ function parseObject(path: string, text: string): Obj {
   return value;
 }
 
-/** [min, max, kind]: num/int = a scalar, range/intrange = [low, high]. */
-type Knob = [number, number, "num" | "int" | "range" | "intrange"];
-const P: Knob = [0, 1, "num"];
+/** The part of a file a candidate may change (randomization.json: `sim` + `video_augmentation`), for the lint. */
+function editableText(path: string, text: string): string {
+  if (path !== RANDOMIZATION) return text;
+  try {
+    const c = JSON.parse(text);
+    return JSON.stringify({ sim: c.sim, video_augmentation: c.video_augmentation });
+  } catch {
+    return text;
+  }
+}
 
-/** Every entropy knob and its physical bounds (CONTRACT.md "randomization.json"). */
-export const ENTROPY_KNOBS: Record<string, Record<string, Knob>> = {
-  video_aug: { p: P, brightness: [0, 0.9, "num"], contrast: [0, 0.9, "num"], saturation: [0, 0.9, "num"], shift_px: [0, 64, "int"], noise_std: [0, 0.3, "num"] },
-  "sim_dr.lighting": { intensity: [0.05, 5, "range"], color_temp_k: [2000, 10000, "range"], glare_p: P },
-  "sim_dr.texture": { swap_p: P },
-  "sim_dr.camera": { jitter_mm: [0, 50, "num"], jitter_deg: [0, 10, "num"] },
-  "sim_dr.distractors": { count: [0, 10, "intrange"] },
-  "sim_dr.physics": { friction_scale: [0.1, 3, "range"], mass_scale: [0.5, 2, "range"] },
-  "sim_dr.sensor": { motion_blur_p: P, noise_std: [0, 0.3, "num"], occlusion_p: P, frame_drop_p: [0, 0.5, "num"] },
+// ---------------------------------------------------------------- entropy
+
+/** [min, max, kind]: num/int = a scalar, range/intrange = [low, high], oddints = a list of odd integers. */
+type Knob = [number, number, "num" | "int" | "range" | "intrange" | "oddints"];
+/** A knob, a boolean, a value that must stay as it is, or a nested block. */
+type Spec = Knob | "bool" | "fixed" | { [key: string]: Spec };
+const P: Knob = [0, 1, "num"];
+const jitter = (pos: number, rot: number): Spec => ({
+  pos_sigma_m: [0, pos / 2, "num"], pos_max_m: [0, pos, "num"], rot_sigma_deg: [0, rot / 2, "num"], rot_max_deg: [0, rot, "num"],
+});
+
+/**
+ * Every entropy knob of the real randomization.json and its realistic bounds (a lab that really varies this
+ * much, not a physics limit). Read by learning/arch/datagen/dr.py (`sim`) and learning/arch/train/train.py
+ * (`video_augmentation`). `seeds`, `gen`, `version`, `task` and `_doc` are never edited.
+ */
+export const ENTROPY_KNOBS: { sim: Spec; video_augmentation: Spec } = {
+  sim: {
+    level: "fixed",
+    cart: { dx_m: [0, 0.04, "num"], dy_m: [0, 0.04, "num"], dyaw_deg: [0, 4, "num"] },
+    dish: { r_m: [0, 0.025, "num"], yaw_deg: [0, 360, "range"] },
+    boat: { dx_m: [0, 0.02, "num"], dy_m: [0, 0.01, "num"], dyaw_deg: [0, 8, "num"] },
+    ball: {
+      r_on_dish_m: [0, 0.03, "num"], any_orientation: "bool", mass_kg: [0.022, 0.03, "range"],
+      static_mu: [0.2, 0.6, "range"], dynamic_over_static: [0.7, 1, "num"],
+    },
+    light: { highbay_scale: [0.3, 2, "range"], cct_k: [2700, 7500, "range"] },
+    camera_jitter: { praxis_top: jitter(0.04, 4), praxis_wrist: jitter(0.01, 3) },
+    textures: { enabled: "bool", tint: [0.6, 1.4, "range"], materials: "fixed" },
+    physics: "fixed",
+  },
+  video_augmentation: {
+    color_jitter: { p: P, brightness: [0, 0.5, "num"], contrast: [0, 0.5, "num"], saturation: [0, 0.5, "num"], hue: [0, 0.1, "num"] },
+    blur: { p: P, kernel: [1, 9, "oddints"], sigma: [0.05, 3, "range"] },
+    noise: { p: P, gaussian_std: [0, 0.08, "range"] },
+    crop: { p: P, scale: [0.6, 1, "range"], ratio: [1.3, 1.9, "range"] },
+  },
 };
+/** Top-level keys a candidate never changes (seeds.holdout_min above all). */
+export const ENTROPY_FIXED = ["_doc", "version", "task", "seeds", "gen"];
 
 function knobProblem(value: unknown, [min, max, kind]: Knob): string | null {
-  const int = kind.startsWith("int");
+  const int = kind.startsWith("int") || kind === "oddints";
   const ok = (x: unknown) => typeof x === "number" && Number.isFinite(x) && x >= min && x <= max && (!int || Number.isInteger(x));
+  if (kind === "oddints") {
+    const good = Array.isArray(value) && value.length >= 1 && value.length <= 4 && value.every((x) => ok(x) && (x as number) % 2 === 1);
+    return good ? null : `must be a list of 1-4 odd integers in [${min}, ${max}]`;
+  }
   if (kind.endsWith("range")) {
     const good = Array.isArray(value) && value.length === 2 && value.every(ok) && (value[0] as number) <= (value[1] as number);
     return good ? null : `must be [low, high]${int ? " integers" : ""} with ${min} <= low <= high <= ${max}`;
@@ -82,94 +139,102 @@ function knobProblem(value: unknown, [min, max, kind]: Knob): string | null {
   return ok(value) ? null : `must be ${int ? "an integer" : "a number"} in [${min}, ${max}]`;
 }
 
-function checkBlock(where: string, block: unknown, knobs: Record<string, Knob>, problems: string[]): void {
-  if (!isObj(block)) {
+function checkSpec(where: string, value: unknown, spec: Spec, current: unknown, problems: string[]): void {
+  if (spec === "fixed") {
+    if (current !== undefined && !isDeepStrictEqual(value, current)) problems.push(`${where} is fixed (it must match the lab); leave it as it is`);
+  } else if (spec === "bool") {
+    if (typeof value !== "boolean") problems.push(`${where} must be true or false`);
+  } else if (Array.isArray(spec)) {
+    const problem = knobProblem(value, spec);
+    if (problem) problems.push(`${where} ${problem}`);
+  } else if (!isObj(value)) {
     problems.push(`${where} must be an object`);
-    return;
-  }
-  for (const [key, value] of Object.entries(block)) {
-    if (key === "_doc") {
-      if (typeof value !== "string") problems.push(`${where}._doc must be a string`);
-    } else if (!(key in knobs)) {
-      problems.push(`${where}.${key} is not a known knob (known: ${Object.keys(knobs).join(", ")})`);
-    } else {
-      const problem = knobProblem(value, knobs[key]);
-      if (problem) problems.push(`${where}.${key} ${problem}`);
+  } else {
+    const cur = isObj(current) ? current : {};
+    for (const [key, v] of Object.entries(value)) {
+      if (key.startsWith("_")) {
+        if (typeof v !== "string") problems.push(`${where}.${key} must be a string`);
+      } else if (!(key in spec)) problems.push(`${where}.${key} is not a known knob (known: ${Object.keys(spec).join(", ")})`);
+      else checkSpec(`${where}.${key}`, v, spec[key], cur[key], problems);
     }
+    for (const key of Object.keys(spec)) if (!(key in value)) problems.push(`${where}.${key} is missing`);
   }
-  for (const key of Object.keys(knobs)) if (!(key in block)) problems.push(`${where}.${key} is missing`);
 }
 
 const fail = (domain: string, problems: string[]) => {
   if (problems.length) throw new Error(`${domain}: ${problems.join("; ")}`);
 };
 
-export function validateEntropy(files: Files): void {
+export function validateEntropy(files: Files, current: Files = {}): void {
   const problems: string[] = [];
   for (const [path, text] of Object.entries(files)) {
     const cfg = parseObject(path, text);
-    problems.push(...sealedProblems(path, text));
-    for (const key of Object.keys(cfg)) if (!["_doc", "video_aug", "sim_dr"].includes(key)) problems.push(`unknown block "${key}" (known: video_aug, sim_dr)`);
-    if (!("video_aug" in cfg)) problems.push("video_aug block is missing");
-    else checkBlock("video_aug", cfg.video_aug, ENTROPY_KNOBS.video_aug, problems);
-    if ("sim_dr" in cfg) {
-      const dr = cfg.sim_dr;
-      if (!isObj(dr)) problems.push("sim_dr must be an object");
-      else {
-        for (const [key, block] of Object.entries(dr)) {
-          const knobs = ENTROPY_KNOBS[`sim_dr.${key}`];
-          if (key === "_doc") {
-            if (typeof block !== "string") problems.push("sim_dr._doc must be a string");
-          } else if (!knobs) problems.push(`unknown block "sim_dr.${key}"`);
-          else checkBlock(`sim_dr.${key}`, block, knobs, problems);
-        }
+    const cur = current[path] ? parseObject(`current ${path}`, current[path]) : undefined;
+    problems.push(...sealedProblems(path, editableText(path, text)));
+    for (const key of Object.keys(cfg)) {
+      if (!(key in ENTROPY_KNOBS) && !ENTROPY_FIXED.includes(key)) problems.push(`unknown top-level key "${key}" (edit only sim and video_augmentation)`);
+    }
+    for (const key of ENTROPY_FIXED) {
+      if (cur && !isDeepStrictEqual(cfg[key], cur[key])) problems.push(`"${key}" is never edited (only sim and video_augmentation are)`);
+    }
+    const seeds = cfg.seeds;
+    if (!isObj(seeds) || seeds.holdout_min !== HELDOUT_SEED) problems.push(`seeds.holdout_min must stay ${HELDOUT_SEED}`);
+    for (const key of ["sim", "video_augmentation"] as const) {
+      if (!(key in cfg)) problems.push(`${key} block is missing`);
+      else checkSpec(key, cfg[key], ENTROPY_KNOBS[key], cur?.[key], problems);
+    }
+    const cj = (cfg.sim as any)?.camera_jitter;
+    for (const view of ["praxis_top", "praxis_wrist"]) {
+      const j = isObj(cj) ? cj[view] : undefined;
+      if (!isObj(j)) continue;
+      if ((j.pos_sigma_m as number) > (j.pos_max_m as number) || (j.rot_sigma_deg as number) > (j.rot_max_deg as number)) {
+        problems.push(`sim.camera_jitter.${view}: each sigma must be <= its max`);
       }
     }
   }
   fail("entropy", problems);
 }
 
-export const POLICIES = ["act", "diffusion", "groot-n1.7"];
-export const DATA_SOURCES = ["felipe_demos", "sim"];
+// ---------------------------------------------------------------- training recipe
+
+/** Overrides of learning/arch/train/train.py RECIPE that `train --recipe` accepts, with sane bounds. */
+export const RECIPE_KNOBS: Record<string, Knob> = {
+  steps: [5000, 200000, "int"],
+  batch: [8, 256, "int"],
+  lr: [1e-6, 1e-3, "num"],
+  lr_backbone: [0, 1e-4, "num"],
+  weight_decay: [0, 0.1, "num"],
+  warmup: [0, 10000, "int"],
+  grad_clip: [0.1, 100, "num"],
+  chunk: [5, 100, "int"],
+  kl_weight: [0, 100, "num"],
+  dropout: [0, 0.5, "num"],
+};
 
 export function validateRecipe(files: Files): void {
   const problems: string[] = [];
   for (const [path, text] of Object.entries(files)) {
     const r = parseObject(path, text);
     problems.push(...sealedProblems(path, text));
-    const known = ["_doc", "policy", "lr", "batch", "epochs", "chunk", "data_mix"];
-    for (const key of Object.keys(r)) if (!known.includes(key)) problems.push(`unknown key "${key}" (known: ${known.join(", ")})`);
-    if (r._doc !== undefined && typeof r._doc !== "string") problems.push("_doc must be a string");
-    if (!POLICIES.includes(r.policy as string)) problems.push(`policy must be one of ${POLICIES.join(", ")}`);
-    const scalars: Record<string, Knob> = { batch: [1, 1024, "int"], epochs: [1, 2000, "int"], chunk: [1, 200, "int"] };
-    if (!(typeof r.lr === "number" && r.lr > 0 && r.lr <= 0.01)) problems.push("lr must be a number in (0, 0.01]");
-    for (const [key, knob] of Object.entries(scalars)) {
-      const problem = knobProblem(r[key], knob);
-      if (problem) problems.push(`${key} ${problem}`);
-    }
-    const mix = r.data_mix;
-    if (!isObj(mix) || Object.keys(mix).length === 0) problems.push("data_mix must be an object of source weights");
-    else {
-      let sum = 0;
-      for (const [source, weight] of Object.entries(mix)) {
-        if (!DATA_SOURCES.includes(source)) problems.push(`data_mix.${source} is not a known source (known: ${DATA_SOURCES.join(", ")})`);
-        if (typeof weight !== "number" || !(weight >= 0 && weight <= 1)) problems.push(`data_mix.${source} must be a weight in [0, 1]`);
-        else sum += weight;
+    for (const [key, value] of Object.entries(r)) {
+      if (key === "_doc") {
+        if (typeof value !== "string") problems.push("_doc must be a string");
+      } else if (!(key in RECIPE_KNOBS)) problems.push(`unknown key "${key}" (known: _doc, ${Object.keys(RECIPE_KNOBS).join(", ")})`);
+      else {
+        const problem = knobProblem(value, RECIPE_KNOBS[key]);
+        if (problem) problems.push(`${key} ${problem}`);
       }
-      if (Math.abs(sum - 1) > 1e-6) problems.push(`data_mix weights sum to ${round(sum)}, not 1`);
     }
+    if (typeof r.warmup === "number" && typeof r.steps === "number" && r.warmup >= r.steps) problems.push("warmup must be below steps");
   }
   fail("training-recipe", problems);
 }
 
-export const TASKS = ["P4a", "P4b_A", "P4c", "P5", "LOOP"];
-export const PERTURBATIONS = ["lighting", "glare", "texture", "camera", "people", "friction", "mass", "blur", "noise", "occlusion", "drops"];
-export const SUCCESS_METRICS = ["success", "success_gt", "success_strict"];
+// ---------------------------------------------------------------- benchmark (proposals for Felipe)
 
-function hasKey(value: unknown, key: string): boolean {
-  if (Array.isArray(value)) return value.some((v) => hasKey(v, key));
-  return isObj(value) && Object.entries(value).some(([k, v]) => k === key || hasKey(v, key));
-}
+export const TASKS = ["T1"];
+export const PERTURBATIONS = ["lighting", "glare", "texture", "camera", "people", "friction", "mass", "pose", "blur", "noise", "occlusion", "drops"];
+export const SUCCESS_METRICS = ["success", "success_gt", "success_strict"];
 
 export function validateChaos(files: Files): void {
   const problems: string[] = [];
@@ -177,9 +242,8 @@ export function validateChaos(files: Files): void {
     const c = parseObject(path, text);
     const stem = path.slice(path.lastIndexOf("/") + 1, -".json".length);
     problems.push(...sealedProblems(path, text));
-    const known = ["_doc", "id", "task", "description", "perturbation", "success", "seeds"];
+    const known = ["_doc", "id", "task", "description", "perturbation", "success"];
     for (const key of Object.keys(c)) if (!known.includes(key)) problems.push(`${path}: unknown key "${key}" (known: ${known.join(", ")})`);
-    if (hasKey(c, "split")) problems.push(`${path}: sets a split; new scenarios join dev by construction`);
     if (c.id !== stem || !/^chaos-[a-z0-9-]+$/.test(stem)) problems.push(`${path}: id must equal the file name ("${stem}", chaos-<kebab>)`);
     if (!TASKS.includes(c.task as string)) problems.push(`${path}: task must be one of ${TASKS.join(", ")}`);
     if (typeof c.description !== "string" || !c.description.trim()) problems.push(`${path}: description must say what lab condition this models`);
@@ -195,10 +259,6 @@ export function validateChaos(files: Files): void {
     if (!isObj(s) || !SUCCESS_METRICS.includes(s.metric as string) || typeof s.criterion !== "string" || !s.criterion.trim()) {
       problems.push(`${path}: success must be {"metric": ${SUCCESS_METRICS.join(" | ")}, "criterion": "<the checkable end state>"}`);
     }
-    if (c.seeds !== undefined) {
-      const problem = knobProblem(c.seeds, [DEV_SEEDS[0], DEV_SEEDS[1], "intrange"]);
-      if (problem) problems.push(`${path}: seeds ${problem}`);
-    }
   }
   fail("benchmark", problems);
 }
@@ -207,44 +267,44 @@ export function validateChaos(files: Files): void {
 
 const digest = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 16);
 
-interface Shell {
+/** One CLI call: argv after `python -m learning.arch.cli`, the JSON it wrote to `--out`. */
+export type Runner = (args: string[]) => Promise<Obj>;
+
+export interface Shell {
   python: string;
   labDir: string;
+  /** Replaces the real subprocess (tests, dry runs). */
+  run?: Runner;
 }
 
-/** One pipeline call (no shell); stdout must be exactly one JSON object. */
+/** One pipeline call (no shell, cwd = the lab dir); the JSON result is read from the `--out` file. */
 export function callCli(shell: Shell, args: string[]): Promise<Obj> {
+  if (shell.run) return shell.run(args);
+  const out = args[args.indexOf("--out") + 1];
   return new Promise((done, failed) => {
     execFile(
       shell.python,
       ["-m", "learning.arch.cli", ...args],
       { cwd: shell.labDir, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" }, maxBuffer: 64 * 1024 * 1024 },
-      (error, stdout, stderr) => {
+      (error, _stdout, stderr) => {
         if (error) {
           const code = (error as { code?: unknown }).code;
           failed(new Error(`dodo ${args[0]} failed (exit ${code ?? "?"}): ${String(stderr).trim().split("\n").slice(-5).join(" | ") || error.message}`));
           return;
         }
-        try {
-          done(parseObject(`dodo ${args[0]} stdout`, String(stdout).trim()));
-        } catch (e) {
-          failed(e);
-        }
+        readFile(out, "utf8").then((text) => done(parseObject(`dodo ${args[0]} --out`, text)), failed);
       },
     );
   });
 }
 
-const usdOf = (o: Obj, what: string): number => {
-  if (o.usd === undefined || o.usd === null) return 0;
-  if (typeof o.usd !== "number" || !(o.usd >= 0)) throw new Error(`${what}: usd must be a number >= 0`);
-  return o.usd;
-};
-
 function needString(o: Obj, key: string, what: string): string {
   if (typeof o[key] !== "string" || !(o[key] as string).trim()) throw new Error(`${what}: "${key}" must be a non-empty string`);
   return o[key] as string;
 }
+
+/** AWS cost a call reports (`train` has cost_usd; gen-data and bench report none yet: CONTRACT.md gaps). */
+const usdOf = (o: Obj): number => (typeof o.cost_usd === "number" && o.cost_usd >= 0 ? o.cost_usd : 0);
 
 /** Runs `make` once per cache file; returns the cached output and whether it ran now. */
 async function cached(path: string, make: () => Promise<Obj>): Promise<{ out: Obj; fresh: boolean }> {
@@ -254,95 +314,133 @@ async function cached(path: string, make: () => Promise<Obj>): Promise<{ out: Ob
   return { out, fresh: true };
 }
 
-const share = (x: unknown, what: string): number => {
-  if (typeof x !== "number" || !(x >= 0 && x <= 1)) throw new Error(`${what} must be a success rate in [0, 1]`);
-  return x;
+/**
+ * gen-data reads the config from the lab checkout (it rsyncs learning/arch to the box) and train reads
+ * `video_augmentation` only from the lab's randomization.json, so a candidate's file sits there for the call
+ * and the lab's own file is restored after (also at the next call if a crash left the backup behind).
+ * shortcut: one evaluation at a time per lab dir (core evaluates sequentially); use one lab checkout per lineage.
+ */
+async function withLabConfig<T>(labDir: string, text: string, call: () => Promise<T>): Promise<T> {
+  const path = join(labDir, RANDOMIZATION);
+  const backup = `${path}.hegemon-backup`;
+  if (existsSync(backup)) await rename(backup, path);
+  if ((await readFile(path, "utf8")) === text) return call();
+  await copyFile(path, backup);
+  await writeFile(path, text);
+  try {
+    return await call();
+  } finally {
+    await rename(backup, path);
+  }
+}
+
+/** `bench` argv for one split: tasks and chaos conditions from the scenario ids (`<task>/<condition>`). */
+export function benchArgs(policy: string, scenarios: string[], n: number, tag: string): string[] {
+  const tasks = [...new Set(scenarios.map((s) => s.split("/")[0]))];
+  const chaos = [...new Set(scenarios.map((s) => s.split("/")[1]))].filter((c) => c !== "nominal");
+  return ["bench", "--policy", policy, "--tasks", ...tasks, "--chaos", ...chaos, "--n", String(n), "--tag", tag];
+}
+
+const count = (x: unknown, what: string): number => {
+  if (!Number.isInteger(x) || (x as number) < 0) throw new Error(`${what} must be an integer >= 0`);
+  return x as number;
 };
 
-/** Strict mapping of `bench` stdout to RunScore[]; refuses scenarios outside the request. */
-export function mapBench(out: Obj, req: Pick<EvaluateRequest, "split" | "scenarios" | "reps">): RunScore[] {
-  if (!Array.isArray(out.runs)) throw new Error("dodo bench: \"runs\" must be an array");
-  const seen = new Set<string>();
-  return out.runs.map((raw: unknown, i: number) => {
-    const what = `dodo bench run ${i}`;
-    if (!isObj(raw)) throw new Error(`${what}: not an object`);
-    const scenario = needString(raw, "scenario", what);
-    if (!req.scenarios.includes(scenario)) throw new Error(`${what}: scenario "${scenario}" is not in the requested ${req.split} split; refusing`);
-    const rep = raw.rep;
-    if (!Number.isInteger(rep) || (rep as number) < 1 || (rep as number) > req.reps) throw new Error(`${what}: rep must be an integer in [1, ${req.reps}]`);
-    if (seen.has(`${scenario}#${rep}`)) throw new Error(`${what}: duplicate ${scenario} rep ${rep}`);
-    seen.add(`${scenario}#${rep}`);
-    const sim = share(raw.sim_success, `${what}: sim_success`);
-    const real = raw.real_success === undefined || raw.real_success === null ? null : share(raw.real_success, `${what}: real_success`);
-    if (raw.valid !== undefined && typeof raw.valid !== "boolean") throw new Error(`${what}: valid must be a boolean`);
-    if (raw.seeds !== undefined) {
-      const problem = knobProblem(raw.seeds, [0, Number.MAX_SAFE_INTEGER, "intrange"]);
-      if (problem) throw new Error(`${what}: seeds ${problem}`);
-      if (req.split !== "heldout" && (raw.seeds as number[])[1] >= HELDOUT_SEED) throw new Error(`${what}: a ${req.split} run used held-out seeds`);
+/**
+ * Strict mapping of `bench` output ({task: {condition: {n, success, ...}}}) to one RunScore per scenario.
+ * bench always runs nominal; a nominal cell outside the request is dropped, any other foreign cell is refused.
+ */
+export function mapBench(out: Obj, req: Pick<EvaluateRequest, "split" | "scenarios" | "tag">): RunScore[] {
+  const runs: RunScore[] = [];
+  for (const [task, cells] of Object.entries(out)) {
+    if (!isObj(cells)) throw new Error(`dodo bench: "${task}" must map conditions to cells`);
+    for (const [condition, cell] of Object.entries(cells)) {
+      const id = `${task}/${condition}`;
+      const what = `dodo bench ${id}`;
+      if (!req.scenarios.includes(id)) {
+        if (condition === "nominal") continue;
+        throw new Error(`${what}: not in the requested ${req.split} split; refusing`);
+      }
+      if (!isObj(cell)) throw new Error(`${what}: not an object`);
+      const n = count(cell.n, `${what}: n`);
+      const success = count(cell.success, `${what}: success`);
+      if (success > n) throw new Error(`${what}: success ${success} > n ${n}`);
+      const score = n ? success / n : 0;
+      runs.push({
+        scenarioId: id,
+        rep: 1,
+        runId: `${req.tag}/${id}`,
+        score,
+        valid: n > 0,
+        metrics: { sim: score, real: null, gap: null, n, invalid: typeof cell.invalid === "number" ? cell.invalid : 0, usd: 0 },
+      });
     }
-    return {
-      scenarioId: scenario,
-      rep: rep as number,
-      runId: needString(raw, "run_id", what),
-      score: real ?? sim,
-      valid: raw.valid !== false,
-      metrics: { sim, real, gap: real === null ? null : sim - real, usd: usdOf(raw, what) },
-    };
-  });
+  }
+  return runs;
 }
 
 /** gen-data -> train -> bench for one candidate, caching data and policy across splits. */
-export async function evaluateDodo(shell: Shell, req: EvaluateRequest): Promise<RunScore[]> {
+export async function evaluateDodo(shell: Shell, req: EvaluateRequest, n: number): Promise<RunScore[]> {
   const cache = join(req.runDir, "dodo-cache");
   await mkdir(cache, { recursive: true });
   // The candidate's own files, else the lab's current ones (a recipe candidate keeps the lab's entropy).
   const at = (rel: string) => resolve(rel in req.candidate.files ? req.candidate.dir : shell.labDir, rel);
-  const config = at(RANDOMIZATION);
+  const config = await readFile(at(RANDOMIZATION), "utf8");
   const recipe = at(RECIPE);
   const hasRecipe = existsSync(recipe);
-  const dataKey = digest(await readFile(config, "utf8"));
+  const { video_augmentation: aug, ...simPart } = parseObject(RANDOMIZATION, config);
+  // Data depends on everything but the video augmentation (applied by the trainer), so an aug-only edit reuses it.
+  const dataKey = digest(JSON.stringify(simPart));
+  const outFile = (name: string) => join(cache, `${name}.out.json`);
   const gen = await cached(join(cache, `data-${dataKey}.json`), () =>
-    callCli(shell, ["gen-data", "--config", config]),
+    withLabConfig(shell.labDir, config, () =>
+      callCli(shell, ["gen-data", "--config", RANDOMIZATION, "--id", `hg_${dataKey}`, "--out", outFile(`data-${dataKey}`)])),
   );
-  const data = needString(gen.out, "data", "dodo gen-data");
-  const trainKey = digest(`${data}\0${hasRecipe ? await readFile(recipe, "utf8") : "(no recipe)"}`);
+  const data = needString(gen.out, "s3", "dodo gen-data");
+  const trainKey = digest(`${data}\0${JSON.stringify(aug)}\0${hasRecipe ? await readFile(recipe, "utf8") : "(no recipe)"}`);
   const trained = await cached(join(cache, `train-${trainKey}.json`), () =>
-    callCli(shell, ["train", "--data", data, ...(hasRecipe ? ["--recipe", recipe] : [])]),
+    withLabConfig(shell.labDir, config, () =>
+      callCli(shell, ["train", "--data", data, ...(hasRecipe ? ["--recipe", recipe] : []), "--run-id", `hg-${trainKey}`, "--out", outFile(`train-${trainKey}`)])),
   );
-  const policy = needString(trained.out, "policy", "dodo train");
-  const chaos = resolve(shell.labDir, CHAOS_DIR);
-  const withChaos = req.split === "dev" && chaosIds(shell.labDir).length > 0;
-  const out = await callCli(shell, [
-    "bench", "--policy", policy, "--split", req.split,
-    ...(withChaos ? ["--scenarios", chaos] : []),
-  ]);
+  const policy = needString(trained.out, "ckpt", "dodo train");
+  // The tag names the box's run dir (and its plan.json cache): unique per arm, exam and policy.
+  const tag = `${req.tag}-${digest(JSON.stringify([req.scenarios, n, policy])).slice(0, 6)}`;
+  const out = await callCli(shell, [...benchArgs(policy, req.scenarios, n, tag), "--out", outFile(`bench-${tag}`)]);
   const runs = mapBench(out, req);
-  const upstream = (gen.fresh ? usdOf(gen.out, "dodo gen-data") : 0) + (trained.fresh ? usdOf(trained.out, "dodo train") : 0);
+  const upstream = (gen.fresh ? usdOf(gen.out) : 0) + (trained.fresh ? usdOf(trained.out) : 0);
   if (runs.length > 0 && upstream > 0) runs[0].metrics = { ...runs[0].metrics, usd: (runs[0].metrics?.usd as number) + upstream };
   return runs;
 }
 
-/** chaos-<id> stems of the lab's applied chaos scenarios (they join dev as chaos/<id>). */
-export function chaosIds(labDir: string): string[] {
-  const dir = join(labDir, CHAOS_DIR);
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir).filter((n) => /^chaos-.+\.json$/.test(n)).sort().map((n) => n.slice(0, -".json".length));
+export interface DodoExam extends Exam {
+  /** Hold-out entries per split (`bench --n`, the first n of seeds 900000..). */
+  n: Record<Split, number>;
 }
 
-function loadExam(labDir: string): Exam {
+export function loadExam(): DodoExam {
   const raw = parseObject("packs/dodo/exam.json", readFileSync(join(PACK_DIR, "exam.json"), "utf8"));
-  const list = (k: string) => {
+  const list = (k: Split) => {
     const v = raw[k];
-    if (!Array.isArray(v) || v.length === 0 || !v.every((x) => typeof x === "string")) throw new Error(`exam.json: ${k} must be a non-empty list of ids`);
+    if (!Array.isArray(v) || v.length === 0 || !v.every((x) => typeof x === "string" && /^[A-Za-z0-9]+\/[a-z_]+$/.test(x))) {
+      throw new Error(`exam.json: ${k} must be a non-empty list of <task>/<condition> ids`);
+    }
     return v as string[];
   };
-  if (!Number.isInteger(raw.reps) || (raw.reps as number) < 1) throw new Error("exam.json: reps must be a positive integer");
-  return { dev: [...list("dev"), ...chaosIds(labDir).map((id) => `chaos/${id}`)], guard: list("guard"), heldout: list("heldout"), reps: raw.reps as number };
+  const exam = { dev: list("dev"), guard: list("guard"), heldout: list("heldout") };
+  const seen = [...exam.dev, ...exam.guard, ...exam.heldout];
+  if (new Set(seen).size !== seen.length) throw new Error("exam.json: a scenario sits in two splits");
+  if (raw.reps !== 1) throw new Error("exam.json: reps must be 1 (bench returns one cell per condition)");
+  const n = raw.n as Record<Split, number>;
+  for (const split of ["dev", "guard", "heldout"] as const) {
+    if (!isObj(n) || !Number.isInteger(n[split]) || n[split] < 1 || n[split] > 50) throw new Error(`exam.json: n.${split} must be an integer in [1, 50]`);
+  }
+  return { ...exam, reps: 1, n };
 }
 
 // ---------------------------------------------------------------- offline drafts
 
 const round = (x: number) => Math.round(x * 10000) / 10000;
+const clamp = (x: number, lo: number, hi: number) => round(Math.min(hi, Math.max(lo, x)));
 
 function edits(path: string, champion: Files, specs: [string, string, (c: any) => void][]): DraftedCandidate[] {
   if (!champion[path]) return [];
@@ -354,8 +452,8 @@ function edits(path: string, champion: Files, specs: [string, string, (c: any) =
     } catch {
       continue; // The champion lacks the block this draft edits.
     }
-    const text = `${JSON.stringify(c, null, 1)}\n`;
-    if (text !== champion[path]) out.push({ label, rationale, files: { [path]: text } });
+    const text = `${JSON.stringify(c, null, 2)}\n`;
+    if (JSON.stringify(c) !== JSON.stringify(JSON.parse(champion[path]))) out.push({ label, rationale, files: { [path]: text } });
   }
   return out;
 }
@@ -364,38 +462,37 @@ export function scriptedDraft(domain: Domain, champion: Files, count: number, ge
   const k = Math.max(1, generation);
   if (domain.name === "entropy") {
     return edits(RANDOMIZATION, champion, [
-      ["sensor-noise-occlusion", "Real lab cameras drop frames, get noisy in low light and are blocked by arms and people walking by; the seed barely trains on any of it.", (c) => {
-        const s = c.sim_dr.sensor;
-        s.noise_std = round(Math.min(0.3, s.noise_std + 0.02 * k));
-        s.occlusion_p = round(Math.min(1, s.occlusion_p + 0.2 * k));
-        s.frame_drop_p = round(Math.min(0.5, s.frame_drop_p + 0.1 * k));
-        c.sim_dr.distractors.count[1] = Math.min(10, c.sim_dr.distractors.count[1] + 2 * k);
+      ["wider-lighting", "The high-bay gets dimmed and the door lets in warm or cold light; widen the light level and colour temperature and the brightness jitter.", (c) => {
+        const l = c.sim.light;
+        l.highbay_scale = [clamp(l.highbay_scale[0] - 0.1 * k, 0.3, 2), clamp(l.highbay_scale[1] + 0.1 * k, 0.3, 2)];
+        l.cct_k = [Math.max(2700, l.cct_k[0] - 300 * k), Math.min(7500, l.cct_k[1] + 300 * k)];
+        const cj = c.video_augmentation.color_jitter;
+        cj.brightness = clamp(cj.brightness + 0.05 * k, 0, 0.5);
       }],
-      ["wider-lighting-motion-blur", "Sun through the roll-up door and polished crucibles cause glare, and arm motion blurs the wrist view; widen lighting and add blur.", (c) => {
-        const l = c.sim_dr.lighting;
-        l.intensity = [round(Math.max(0.05, l.intensity[0] - 0.2 * k)), round(Math.min(5, l.intensity[1] + 0.2 * k))];
-        l.color_temp_k = [Math.max(2000, l.color_temp_k[0] - 500 * k), Math.min(10000, l.color_temp_k[1] + 500 * k)];
-        l.glare_p = round(Math.min(1, l.glare_p + 0.2 * k));
-        c.sim_dr.sensor.motion_blur_p = round(Math.min(1, c.sim_dr.sensor.motion_blur_p + 0.3 * k));
+      ["camera-noise-blur", "Low light and gain make the cameras noisy and arm motion blurs the wrist views; train on more of both.", (c) => {
+        const v = c.video_augmentation;
+        v.noise.p = clamp(v.noise.p + 0.2 * k, 0, 1);
+        v.noise.gaussian_std = [v.noise.gaussian_std[0], clamp(v.noise.gaussian_std[1] + 0.02 * k, v.noise.gaussian_std[0], 0.08)];
+        v.blur.p = clamp(v.blur.p + 0.1 * k, 0, 1);
       }],
-      ["stronger-video-aug", "Camera mounts get bumped and exposure drifts; more pixel shift and noise in video augmentation.", (c) => {
-        const v = c.video_aug;
-        v.shift_px = Math.min(64, v.shift_px + 4 * k);
-        v.noise_std = round(Math.min(0.3, v.noise_std + 0.02 * k));
+      ["wider-contact-and-cart", "Balls from another carton grip differently and the cart is rolled in by hand; widen friction and the cart placement.", (c) => {
+        const b = c.sim.ball;
+        b.static_mu = [clamp(b.static_mu[0] - 0.03 * k, 0.2, 0.6), clamp(b.static_mu[1] + 0.03 * k, 0.2, 0.6)];
+        c.sim.cart.dx_m = clamp(c.sim.cart.dx_m + 0.005 * k, 0, 0.04);
+        c.sim.cart.dy_m = clamp(c.sim.cart.dy_m + 0.005 * k, 0, 0.04);
       }],
     ]).slice(0, count);
   }
   if (domain.name === "training-recipe") {
     return edits(RECIPE, champion, [
-      ["more-felipe-demos", "Teleop demos carry the real lab's look and contact; weight them up in the data mix.", (c) => {
-        const f = round(Math.min(0.9, c.data_mix.felipe_demos + 0.1 * k));
-        c.data_mix = { felipe_demos: f, sim: round(1 - f) };
+      ["longer-training", "Wider randomization needs more steps to fit; train 50% longer.", (c) => {
+        c.steps = Math.min(200000, Math.round((c.steps ?? 40000) * 1.5 ** k));
       }],
-      ["higher-lr", "The seed learning rate is conservative for ACT at this batch size; double it.", (c) => {
-        c.lr = round(Math.min(0.01, c.lr * 2 ** k) * 1e6) / 1e6;
+      ["higher-lr", "The default learning rate is conservative for ACT at batch 64; double it.", (c) => {
+        c.lr = Math.min(1e-3, (c.lr ?? 5e-5) * 2 ** k);
       }],
-      ["longer-training", "Wider randomization needs more passes to fit; train 50% longer.", (c) => {
-        c.epochs = Math.min(2000, Math.round(c.epochs * 1.5 ** k));
+      ["shorter-chunk", "A 2 s action chunk reacts late to a rolling ball; shorten it.", (c) => {
+        c.chunk = Math.max(5, (c.chunk ?? 30) - 5 * k);
       }],
     ]).slice(0, count);
   }
@@ -404,10 +501,10 @@ export function scriptedDraft(domain: Domain, champion: Files, count: number, ge
     if (path in champion) return [];
     const scenario = {
       id: "chaos-roll-up-door-glare",
-      task: "P4a",
+      task: "T1",
       description: "Afternoon sun through the roll-up door: a moving glare patch on the bench and the boat, light level swinging.",
       perturbation: { glare: 0.7, lighting: 0.4 },
-      success: { metric: "success_gt", criterion: "the ball rests in the boat for 2 s (the P4a station ground truth), same as nominal" },
+      success: { metric: "success_gt", criterion: "the ball rests in the boat (the P4a station ground truth), same as nominal" },
     };
     return [{ label: "roll-up-door-glare", rationale: "No scenario stresses glare on its own; the scripted routine is unaffected by glare, so it stays fair.", files: { [path]: `${JSON.stringify(scenario, null, 1)}\n` } }].slice(0, count);
   }
@@ -416,40 +513,39 @@ export function scriptedDraft(domain: Domain, champion: Files, count: number, ge
 
 // ---------------------------------------------------------------- the pack
 
-export function dodoPack(options: { labDir?: string; python?: string } = {}): Pack {
+export function dodoPack(options: { labDir?: string; python?: string; run?: Runner } = {}): Pack {
   const labDir = resolve(options.labDir ?? join(PACK_DIR, "fake"));
-  const shell: Shell = { labDir, python: options.python ?? "python3" };
+  const shell: Shell = { labDir, python: options.python ?? "python3", run: options.run };
   const skill = (name: string) => join(PACK_DIR, "domains", name, "SKILL.md");
+  const { n, ...exam } = loadExam();
   return {
     name: "dodo",
     dir: PACK_DIR,
     domains: [
       { name: "entropy", kind: "student", skill: skill("entropy"), root: labDir, artifacts: [RANDOMIZATION], validate: validateEntropy,
-        applyNotes: "The next gen-data run reads the new randomization.json." },
+        applyNotes: "The next gen-data reads the new sim block and the next train its video_augmentation block." },
       { name: "training-recipe", kind: "student", skill: skill("training-recipe"), root: labDir, artifacts: [RECIPE], validate: validateRecipe,
         applyNotes: "The next train run reads the new train.json (train --recipe)." },
       { name: "benchmark", kind: "instrument", skill: skill("benchmark"), root: labDir, artifacts: [`${CHAOS_DIR}/chaos-*.json`], additiveOnly: true,
-        validate: validateChaos, applyNotes: "A new chaos scenario joins dev as chaos/<id> (bench --scenarios) from the next lineage on." },
+        validate: validateChaos, proposeOnly: "Felipe's chaos suite is frozen (learning/chaos, 1f04642) and bench takes no scenario files; a proposal goes to Felipe" },
     ],
-    exam: loadExam(labDir),
-    promotion: { guardTol: 0.03, plateau: 3 },
+    exam,
+    // Guard is 2 conditions x 10 episodes: one episode moves its mean by 0.05, so allow two.
+    promotion: { guardTol: 0.1, plateau: 3 },
     objective: OBJECTIVE,
-    evaluate: (req) => evaluateDodo(shell, req),
+    frozen: [join(PACK_DIR, "exam.json"), ...SCORER.map((p) => join(labDir, p))],
+    evaluate: (req) => evaluateDodo(shell, req, n[req.split]),
     async dossier({ championRuns }) {
       const lines = ["## Sim vs real (champion, dev)", ""];
       const real = championRuns.filter((r) => typeof r.metrics?.real === "number");
       if (real.length === 0) lines.push("No real-robot evals yet: every score is sim success and the sim-to-real gap is unmeasured.");
       else {
         lines.push("| scenario | sim | real | gap |", "|---|---|---|---|");
-        for (const s of [...new Set(real.map((r) => r.scenarioId))].sort()) {
-          const rs = real.filter((r) => r.scenarioId === s);
-          const mean = (k: string) => rs.reduce((sum, r) => sum + (r.metrics?.[k] as number), 0) / rs.length;
-          lines.push(`| ${s} | ${mean("sim").toFixed(3)} | ${mean("real").toFixed(3)} | ${mean("gap").toFixed(3)} |`);
-        }
+        for (const r of real) lines.push(`| ${r.scenarioId} | ${(r.metrics?.sim as number).toFixed(3)} | ${(r.metrics?.real as number).toFixed(3)} | ${(r.metrics?.gap as number).toFixed(3)} |`);
       }
       return lines.join("\n");
     },
-    lint: (candidate) => Object.entries(candidate).flatMap(([path, text]) => sealedProblems(path, text)),
+    lint: (candidate) => Object.entries(candidate).flatMap(([path, text]) => sealedProblems(path, editableText(path, text))),
     scriptedDraft,
   };
 }

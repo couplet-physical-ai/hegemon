@@ -53,7 +53,7 @@ pass `--drafter scripted`, which uses the pack's `scriptedDraft`.
 | pack | what it improves | evaluator | run |
 |---|---|---|---|
 | [ender](packs/ender/README.md) | Ender's prompts (plant-agent), plus 6 exam domains | LOCAL lanes + the frozen rubric panel | `packs/ender/parity/parity.sh` (dry), then `run --pack packs/ender --domain harness` |
-| [dodo](packs/dodo/README.md) | robot training data entropy, training recipe, chaos bench | arch-bench `gen-data` / `train` / `bench` CLIs ([CONTRACT](packs/dodo/CONTRACT.md)); a fake today | `run --pack packs/dodo --domain entropy --drafter scripted` |
+| [dodo](packs/dodo/README.md) | robot training data entropy, training recipe, chaos proposals | arch-bench `python -m learning.arch.cli gen-data` / `train` / `bench` ([CONTRACT](packs/dodo/CONTRACT.md)); the same-CLI fake by default | `run --pack packs/dodo --domain entropy --drafter scripted` |
 
 ## Add a pack
 

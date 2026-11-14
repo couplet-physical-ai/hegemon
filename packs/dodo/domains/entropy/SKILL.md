@@ -1,72 +1,73 @@
 # Entropy domain: sim randomization + video augmentation for the dodo robots
 
 You are drafting a mutation of `learning/arch/config/randomization.json` in the arch-bench pipeline
-(Exowatt-ExoDyne/physical-ai-lab). It is the ONLY file this domain edits. `gen-data` reads it to build Isaac
-Lab training episodes for the OpenYAM arms and the R2-D2 mobile robot in the materials lab; `train` reads its
-`video_aug` block. A trained policy is then benchmarked on Felipe's referee. Your job is to make the training
-data look like the lab really varies, so the policy keeps working when the lab is not the nominal scene.
+(Exowatt-ExoDyne/physical-ai-lab). It is the ONLY file this domain edits, and only two of its sections:
 
-The file keeps its 1-space JSON indent. Every block may keep (and should update) its `_doc` string. Unknown
-blocks or keys are rejected, and every knob in a present block must be present.
+- `sim`: Isaac Lab domain randomization, drawn per episode on training seeds by `gen-data`
+  (`learning/arch/datagen/dr.py`) for task T1 (P4a: an OpenYAM arm picks the white ball out of the dish and
+  places it in the alumina boat, on the R2-D2 cart at the bench).
+- `video_augmentation`: image augmentation the ACT trainer applies on the fly (`learning/arch/train/train.py`),
+  per sample, with probability `p` per op. Eval frames are never augmented.
 
-## The levers and what they mean in the lab
+The trained policy is then benchmarked on Felipe's referee. Your job is to make the training data vary the way
+the lab really varies, so the policy keeps working when the lab is not the nominal scene.
 
-`video_aug` (training-time image augmentation, per sample and per view, with probability `p`; eval frames are
-never augmented):
+Everything else in the file stays exactly as it is: `seeds`, `gen`, `version`, `task`, `_doc`, and inside `sim`
+the `level`, `physics` (it must match the lab stage) and `textures.materials`. The validator rejects any change
+there, unknown keys, and missing knobs. You may add or update `_note` strings inside the two sections.
 
-- `p` [0, 1]: how often a sample is augmented at all.
-- `brightness`, `contrast`, `saturation` [0, 0.9]: multiplicative factor drawn from [1-x, 1+x]. Exposure
-  drift, auto white balance, a dirty lens.
-- `shift_px` integer [0, 64]: random translation. A camera that sits a few pixels off where it was calibrated.
-- `noise_std` [0, 0.3]: Gaussian pixel noise sigma (0-1 scale). Low light, sensor gain.
+## The levers (realistic bounds; the validator enforces them)
 
-`sim_dr` (Isaac Lab domain randomization, drawn per episode on training seeds only):
+`sim` (a scalar `x` means uniform in [-x, x]; `[lo, hi]` is a range):
 
-- `lighting.intensity` [low, high] in [0.05, 5]: multiplier on the high-bay + fill lux. Lights off at the far
-  bay, a cloudy afternoon, a work lamp left on.
-- `lighting.color_temp_k` [low, high] in [2000, 10000] K: warm work lamps vs daylight through the door.
-- `lighting.glare_p` [0, 1]: chance of a specular hot spot (sun through the roll-up door, a polished crucible).
-- `texture.swap_p` [0, 1]: chance of swapping bench, floor and crucible materials (stained alumina, scorched
-  boats, a new bench mat).
-- `camera.jitter_mm` [0, 50], `camera.jitter_deg` [0, 10]: per-episode extrinsic error of the pole and wrist
-  cameras. Someone bumped the mount.
-- `distractors.count` integer [low, high] in [0, 10]: people walking by, tools and bottles left on the bench.
-- `physics.friction_scale` [low, high] in [0.1, 3]: worn or dusty gripper pads, a damp boat.
-- `physics.mass_scale` [low, high] in [0.5, 2]: different balls and loads.
-- `sensor.motion_blur_p` [0, 1]: blur from arm or base motion.
-- `sensor.noise_std` [0, 0.3]: sim-side pixel noise.
-- `sensor.occlusion_p` [0, 1]: an arm, a cable or a person blocks part of a view.
-- `sensor.frame_drop_p` [0, 0.5]: a frame is dropped and the last one repeated (USB hiccups, a loaded host).
+- `cart.dx_m`, `cart.dy_m` [0, 0.04] m, `cart.dyaw_deg` [0, 4]: the cart is rolled up to the bench by hand.
+- `dish.r_m` [0, 0.025] m: dish placement radius; `dish.yaw_deg` range in [0, 360].
+- `boat.dx_m` [0, 0.02], `boat.dy_m` [0, 0.01] m, `boat.dyaw_deg` [0, 8]: where the boat was set down.
+- `ball.r_on_dish_m` [0, 0.03] m: where the ball sits in the dish; `ball.any_orientation` true/false.
+- `ball.mass_kg` range in [0.022, 0.03], `ball.static_mu` range in [0.2, 0.6], `ball.dynamic_over_static`
+  [0.7, 1]: balls from different cartons, dusty or damp ones.
+- `light.highbay_scale` range in [0.3, 2]: high-bay level (bays switched off, a work lamp on);
+  `light.cct_k` range in [2700, 7500] K: warm lamps vs daylight through the roll-up door.
+- `camera_jitter.praxis_top` (pos_sigma_m <= 0.02, pos_max_m <= 0.04, rot_sigma_deg <= 2, rot_max_deg <= 4)
+  and `camera_jitter.praxis_wrist` (<= 0.005, 0.01, 1.5, 3): calibration error of the policy's cameras, a
+  bumped mount. Each sigma <= its max.
+- `textures.enabled` true/false, `textures.tint` range in [0.6, 1.4]: stained bench tops and floors.
 
-More entropy is not free. Each axis wants to cover the variation the lab really shows, not more: data that is
-far wider than reality dilutes training and costs success on the nominal scene. A range set to something the
-lab never shows (a 5x light swing, 300% friction) is a bug, not robustness.
+`video_augmentation`:
 
-If `sim_dr` is absent (the real file before the isaaclab-data worker adds its blocks), edit `video_aug` only and
-do not invent `sim_dr`.
+- `color_jitter`: `p`, `brightness`, `contrast`, `saturation` [0, 0.5] (factor from [1-x, 1+x]), `hue`
+  [0, 0.1]. Exposure drift, auto white balance, a dirty lens.
+- `blur`: `p`, `kernel` (1-4 odd integers in [1, 9]), `sigma` range in [0.05, 3]. Motion blur, focus.
+- `noise`: `p`, `gaussian_std` range in [0, 0.08] (0-1 scale). Low light, sensor gain.
+- `crop`: `p`, `scale` range in [0.6, 1], `ratio` range in [1.3, 1.9] (the frame is 1.6). A camera that sits a
+  little off where it was calibrated.
+
+More entropy is not free. Each axis should cover the variation the lab really shows, not more: data far wider
+than reality dilutes training and costs success on the nominal scene. A video_augmentation-only change reuses
+the dataset (cheaper); a `sim` change regenerates it.
 
 ## Reading the dossier
 
-- The champion table gives per-scenario success (score) over dev runs. Scenario ids are `<task>/<condition>`:
-  tasks P4a (ball into the boat), P4b_A (boat into the furnace), P4c (push home, close, power on), P5 (unload),
-  LOOP (chained); conditions are lab perturbations (`nominal`, `light_change`, `camera_noise`, ...).
-- Look for the conditions where success falls furthest below the same task's `nominal`. That gap points at an
-  axis of variation the data does not cover. A drop on `nominal` itself after a widening means you went too far.
+- The champion table gives per-scenario success over dev runs. Scenario ids are `T1/<condition>`: `nominal`
+  plus perturbations from Felipe's chaos suite (a bump, a slippery ball, a cart off its mark, noisy cameras, ...).
+  Each is one run over a fixed set of scenes, so a few episodes of difference is noise.
+- Look for the conditions where success falls furthest below `nominal`. That gap points at an axis of
+  variation the data does not cover. A drop on `nominal` itself after a widening means you went too far.
 - The "Sim vs real" section shows real-robot success and `gap` = sim - real when real evals exist. Then the gap
   is the target: prefer the change that closes it, and treat a sim gain that widens it as a loss.
 - Candidate memory is binding: do not re-propose a falsified lever and mechanism without new evidence.
 
 ## One hypothesis per candidate
 
-Each candidate changes one mechanism (for example "people walking by occlude the pole camera: add occlusion
-and distractors"), and its rationale names the dev evidence that motivated it and the real lab condition it
+Each candidate changes one mechanism (for example "the high-bay is often dimmed: widen highbay_scale and the
+brightness jitter"), and its rationale names the dev evidence that motivated it and the real lab condition it
 models. Bundling five unrelated knobs makes the result uninterpretable.
 
 ## Fairness (hard rules)
 
 - The held-out bench is never edited, named or reasoned about. Never write held-out seeds (>= 900000) or the
-  word in any file; the lint rejects it.
+  word in your edits; the lint rejects it. Never touch `seeds`.
 - Never tune to specific seeds or scenario ids. Never name an exam scenario in the file.
-- Entropy models real variation in the lab: lights, glare, crucible textures, camera bumps, people walking by,
-  worn grippers. It never exploits the scorer (for example by shaping data around how a condition is injected).
+- Entropy models real variation in the lab. It never exploits the scorer (for example by shaping data around
+  how a chaos condition is injected).
 - When real evals exist, the sim-to-real gap is the target metric. A sim gain that widens the gap is a loss.
