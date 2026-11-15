@@ -5,11 +5,11 @@ no GPU, no AWS:
 
     python -m learning.arch.cli gen-data --config <randomization.json> [--id ID] [--out FILE]
     python -m learning.arch.cli train --data <uri> [<uri> ...] [--recipe <json file | inline json>] [--run-id ID] [--out FILE]
-    python -m learning.arch.cli bench --policy <ckpt> [--tasks T1] [--chaos <condition> ...] [--n 20] [--tag r0] [--out FILE]
+    python -m learning.arch.cli bench --policy <ckpt> [--tasks T1] [--chaos <condition> ...] [--n 20 | --dev-seeds S ...] [--tag r0] [--out FILE]
 
 As in the real one, train reads `video_augmentation` from the lab's own learning/arch/config/randomization.json
 (not from gen-data's config), and bench runs nominal plus the named chaos conditions on the first n hold-out
-seeds. Deterministic (seeded by the inputs), stdlib only. Writes only to --out and fresh temp dirs.
+seeds (or the given dev seeds 0..999), with per-seed rows and a `_meta` cost block. Deterministic (seeded by the inputs), stdlib only. Writes only to --out and fresh temp dirs.
 The success model is a toy: each chaos condition stresses some axes of lab variation; entropy that covers an
 axis protects against it, and far more entropy than the lab shows dilutes training and costs nominal success.
 """
@@ -133,7 +133,7 @@ def gen_data(argv) -> int:
 
 
 def train(a) -> dict:
-    data = [read_json(os.path.join(uri_path(u), "data.json"), "--data") for u in a.data]
+    data = [read_json(os.path.join(uri_path(u), "data.json"), "--data") for u in [*a.base_data, *a.data]]
     recipe = {}
     if a.recipe:
         recipe = read_json(a.recipe, "--recipe") if os.path.isfile(a.recipe) else json.loads(a.recipe)
@@ -150,6 +150,9 @@ def bench(a) -> dict:
     policy = read_json(os.path.join(uri_path(a.policy), "policy.json"), "--policy")
     if not 1 <= a.n <= len(HOLDOUT):
         raise Usage(f"--n must be in [1, {len(HOLDOUT)}]")
+    if a.dev_seeds is not None and not all(0 <= x < 1000 for x in a.dev_seeds):
+        raise Usage("dev seeds must be in 0..999")
+    seeds = (a.dev_seeds or list(range(a.n))) if a.dev_seeds is not None else HOLDOUT[: a.n]
     unknown = [c for c in a.chaos if c not in CONDITIONS and c != "none"]
     if unknown:
         raise Usage(f"unknown chaos {unknown}")
@@ -164,10 +167,15 @@ def bench(a) -> dict:
         for cond in ["nominal", *[c for c in a.chaos if c not in ("none", "nominal")]]:
             p = p_success(CONDITIONS[cond], cov, factor)
             # the same seed draws the same uniform for every policy: arms are paired
-            wins = sum(random.Random(f"{cond}|{s}").random() < p for s in HOLDOUT[: a.n])
-            cells[cond] = {"n": a.n, "success": wins, "success_pct": round(100 * wins / a.n, 1), "wilson95": [0, 100],
+            rows = [{"seed": s, "valid": True, "success": random.Random(f"{cond}|{s}").random() < p, "failure_mode": None, "time_s": None}
+                    for s in seeds]
+            for r in rows:
+                r["failure_mode"] = None if r["success"] else "pushed_not_lifted"
+            wins = sum(r["success"] for r in rows)
+            cells[cond] = {"n": len(seeds), "success": wins, "rows": rows, "success_pct": round(100 * wins / a.n, 1), "wilson95": [0, 100],
                            "mean_time_s": 15.0, "top_failures": [], "checkpoint": f"act-{key[:8]}", "invalid": 0}
         out[t] = cells
+    out["_meta"] = {"cost_usd": 0.0, "wall_hours": 0.0, "split": "dev" if a.dev_seeds is not None else "holdout", "seeds": seeds}
     return out
 
 
@@ -181,6 +189,8 @@ def main(argv=None) -> int:
         t = sub.add_parser("train")
         t.add_argument("--data", nargs="+", required=True)
         t.add_argument("--recipe", default="")
+        t.add_argument("--aug", default="on")
+        t.add_argument("--base-data", nargs="*", default=[])
         t.add_argument("--run-id", default=None)
         t.add_argument("--timeout-h", type=float, default=6.0)
         t.add_argument("--out", default=None)
@@ -189,6 +199,7 @@ def main(argv=None) -> int:
         b.add_argument("--tasks", nargs="+", default=["T1"])
         b.add_argument("--chaos", nargs="*", default=["nudge_ball", "light_change", "camera_noise"])
         b.add_argument("--n", type=int, default=20)
+        b.add_argument("--dev-seeds", nargs="*", type=int, default=None)
         b.add_argument("--lanes", type=int, default=2)
         b.add_argument("--tag", default="r0")
         b.add_argument("--out", default=None)

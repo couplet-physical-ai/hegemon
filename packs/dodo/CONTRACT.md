@@ -17,14 +17,20 @@ candidate's randomization.json in for the calls (below).
 ```bash
 python -m learning.arch.cli gen-data --config learning/arch/config/randomization.json --id hg_<data key> --out <cache>/data-<key>.out.json
 python -m learning.arch.cli train --data <gen-data s3> [--recipe <abs train.json>] --run-id hg-<train key> --out <cache>/train-<key>.out.json
-python -m learning.arch.cli bench --policy <train ckpt> --tasks T1 --chaos <conditions> --n <n> --tag <arm tag>-<hash> --out <cache>/bench-<tag>.out.json
+python -m learning.arch.cli bench --policy <train ckpt> --tasks T1 --chaos <conditions> --n <n> [--dev-seeds <s> .. <s+n-1>] --tag <arm tag>-<hash> --out <cache>/bench-<tag>.out.json
 ```
+
+Env read by the lab CLI (all optional): `ARCH_ACT_BOX` (train + bench box alias), `ARCH_BOX_USD_H` (that box's $/h for
+`cost_usd`), `ARCH_BENCH_LANES` (bench lanes; the adapter never passes `--lanes`), `ARCH_LANE_GPUS=0,1` (lanes alternate
+the render GPU on a 2-GPU box), `ARCH_TRAIN_BASE_DATA` (datasets prepended to every `train --data`, e.g. Felipe's T1
+demos under each candidate's generated set). Read by the pack: `DODO_SEED_POLICY` (an existing checkpoint stands in for
+the seed arm: its dev / guard / held-out benches run on it, with no gen-data or train).
 
 | call | the adapter reads | notes |
 |---|---|---|
 | `gen-data` | `s3` (dataset prefix), `cost_usd` if ever present | Remote mode: rsyncs `learning/arch/` to the box (`--box`, default `arch-bench-lab`), runs there, uploads to S3. `--id` is always passed: the default id is the UTC date, and gen.py skips finished seeds, so two configs on one day would share a dataset. `--hours`, `--gpus`, `--box` keep the CLI defaults (1 h of demos, GPU 0, `arch-bench-lab`). |
 | `train` | `ckpt`, `cost_usd` | ACT track (`learning/arch/train/run.py`) on `ARCH_ACT_BOX` (default `arch-bench`). `--run-id` is deterministic so a re-run resumes the same box run. The trainer reads `video_augmentation` from the lab's own `learning/arch/config/randomization.json` (train.py `--aug` default), not from `--config`. |
-| `bench` | `{task: {condition: {n, success, invalid, ...}}}` | Felipe's referee (`learning/eval`) with policy `act` on the first `n` hold-out entries (seeds 900000..) under the named chaos conditions; nominal always runs. One cell per condition. |
+| `bench` | `{task: {condition: {n, success, invalid, rows: [{seed, valid, success, failure_mode}]}}, _meta: {cost_usd, split, seeds}}` | Felipe's referee (`learning/eval`) with policy `act` under the named chaos conditions (nominal always runs): on dev seeds (`--dev-seeds`, 0..999, each scene drawn by the hold-out's own generator, `learning.data.randomize.sample(T1, seed, 1)`) for dev and guard, on the first `n` hold-out entries (900000..) for held-out. One run per seed. |
 
 Per-call environment passes through: `ARCH_ACT_BOX`, `ARCH_ACT_GPU`, `ARCH_ACT_WORK`, AWS credentials.
 
@@ -38,23 +44,23 @@ One evaluation at a time per lab dir (core evaluates sequentially).
 
 ## Splits, seeds and scoring
 
-`bench` can only run hold-out seeds: `learning/data/holdout/T1_P4a.json` (900000..900049), and `tabulate`
-refuses any other seed. There is no dev seed range. So the exam partitions Felipe's frozen chaos CONDITIONS
-(`learning/chaos`, frozen at 1f04642) instead of seeds:
+`bench --dev-seeds` runs dev seeds (0..999: never trained on, never hold-out); without it bench runs the first `n`
+hold-out entries (`learning/data/holdout/T1_P4a.json`, 900000..). `tabulate` refuses mixing the two.
 
-| split | scenarios (`exam.json`) | bench args | who runs it |
+| split | scenarios (`exam.json`) | seeds | who runs it |
 |---|---|---|---|
-| dev | `T1/nominal`, `camera_noise`, `friction_low`, `cart_offset`, `nudge_ball` | `--chaos camera_noise friction_low cart_offset nudge_ball --n 10` | every generation |
-| guard | `T1/light_change`, `distractors_near` | `--chaos light_change distractors_near --n 10` | the best dev passer, per generation |
-| held-out | 5 conditions in `exam.json` | `--chaos <those 5> --n 20` | Hegemon's `final` only, once per lineage |
+| dev | `T1/nominal`, `T1/nudge_ball` | dev 0..19 (`--dev-seeds 0 .. 19`) | every generation |
+| guard | `T1/camera_noise`, `T1/friction_low` | dev 100..109 | the best dev passer, per generation |
+| held-out | `T1/nominal@holdout` | hold-out 900000..900019 (`--n 20`) | Hegemon's `final` only, once per lineage |
 
-- Held-out conditions are never run before `final` (core refuses), never edited and never shown to the drafter.
-  The base scenes (hold-out seeds 900000..900019) are shared by every split: the pipeline has no other seeds.
-- bench always runs nominal. In guard and held-out calls the adapter drops that nominal cell; any other cell
-  outside the requested split is refused.
-- One run per scenario (`exam.json` reps = 1): `score` = `success / n` (Felipe's rule: ground truth only for
-  learned policies), `valid` = `n > 0`. `metrics` carry `sim`, `n`, `invalid`, `usd`; `real` and `gap` stay
-  null until real-robot evals exist.
+- Held-out ids end in `@holdout`; they are never run before `final` (core refuses), never edited and never shown
+  to the drafter. Dev and guard scenes are distinct seeds of the same generator as the hold-out.
+- bench always runs nominal. In guard calls the adapter drops that nominal cell; any other cell outside the
+  requested split is refused, and so is a per-seed row whose seed is outside the split's seed range.
+- One run per SEED (`exam.json` reps = 1): `score` = 1 / 0 (Felipe's rule: ground truth only for learned
+  policies), so the paired bootstrap resamples seeds within each scenario. `metrics` carry `sim`, `seed`,
+  `failure_mode` (the dossier lists them), `usd`; `real` and `gap` stay null until real-robot evals exist. A
+  bench without `rows` (an older CLI) maps to one run per scenario.
 - Every arm is benched on the same seeds and conditions, so arms are paired.
 - `exam.json` (splits and `n`) and the scorer files are in the exam digest (`pack.frozen`):
   `learning/arch/cli.py`, `learning/arch/train/{run,batch_act,episode_act}.py`,
@@ -94,16 +100,11 @@ Under the Hegemon run dir (`<run>/dodo-cache/`):
 `chaos-<id>.json` proposals: `id` (= file stem), `task` (`T1`), `description`, `perturbation {<axis>: (0, 1]}`,
 `success {metric: success | success_gt | success_strict, criterion}`.
 
-## Gaps in the pipeline today (the adapter works around them; none is required)
+## Gaps (all closed in arch-bench 15b63e4, robot-tlh)
 
-| gap | effect | the fix it would want |
-|---|---|---|
-| bench runs hold-out seeds only (`tabulate` refuses others; `learning.eval.plan --dev-seeds` exists but cli.py does not pass it) | dev / guard share base scenes with held-out; the split is by condition | `bench --dev-seeds` (seeds 0..999, never trained on) for dev / guard |
-| bench stdout has cells, not per-seed rows | one run per condition, weak paired statistics | per-seed rows (or `seeds` + per-seed success) in the bench JSON |
-| gen-data and bench report no cost (train has `cost_usd`) | `--max-usd` sees train only | `cost_usd` on all three |
-| gen-data's default `--id` is the date | the adapter must pass `--id` | an id derived from the config hash |
-| trainer's `--aug` is not on `train` | the adapter swaps the lab's file | `train --aug <file>` |
-| `--box` / `--gpus` / `--hours` of gen-data are not set by the adapter | CLI defaults (`arch-bench-lab`, GPU 0, 1 h) | point the ssh alias at the box you start |
+`bench --dev-seeds`, per-seed `rows`, `cost_usd` on gen-data / train / bench (`_meta`), gen-data's default `--id`
+from the config hash, `train --aug on|off|<file>` and `train --base-data`. The adapter still swaps the candidate's
+randomization.json into the lab for gen-data and train (gen-data rsyncs the lab's learning/arch to the box).
 
 ## The fake
 

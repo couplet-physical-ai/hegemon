@@ -149,7 +149,7 @@ describe("dodo validators", () => {
     }
   });
 
-  it("exam: disjoint splits over real chaos conditions, reps 1, scorer files frozen", () => {
+  it("exam: disjoint splits over real chaos conditions, dev/guard on disjoint dev seeds, held-out on hold-out, scorer frozen", () => {
     const exam = loadExam();
     const known = JSON.parse(
       execFileSync("python3", ["-c", "import json; from learning.arch.cli import CONDITIONS; print(json.dumps(sorted(CONDITIONS)))"], {
@@ -159,9 +159,11 @@ describe("dodo validators", () => {
     );
     const all = [...exam.dev, ...exam.guard, ...exam.heldout];
     expect(new Set(all).size).toBe(all.length);
-    expect(all.map((id) => id.split("/")[1]).sort()).toEqual(known);
+    for (const id of all) expect(known).toContain(id.split("/")[1].replace("@holdout", ""));
     expect(exam.dev).toContain("T1/nominal");
-    expect(exam.n).toEqual({ dev: 10, guard: 10, heldout: 20 });
+    expect(exam.heldout.every((id) => id.endsWith("@holdout"))).toBe(true);
+    expect(exam.n).toEqual({ dev: 20, guard: 10, heldout: 20 });
+    expect(exam.seeds).toEqual({ dev: 0, guard: 100, heldout: "holdout" });
     const pack = dodoPack({ labDir: "/lab" });
     expect(pack.exam.reps).toBe(1);
     expect(pack.frozen).toContain("/lab/learning/eval/stats.py");
@@ -179,6 +181,37 @@ describe("dodo adapter", () => {
       "bench", "--policy", "s3://ck/final/", "--tasks", "T1", "--chaos", "camera_noise", "cart_offset", "--n", "10", "--tag", "t",
     ]);
     expect(benchArgs("p", ["T1/light_change"], 10, "t")).toContain("light_change");
+    expect(benchArgs("p", ["T1/nominal", "T1/nudge_ball"], 3, "t", 100)).toEqual([
+      "bench", "--policy", "p", "--tasks", "T1", "--chaos", "nudge_ball", "--n", "3", "--dev-seeds", "100", "101", "102", "--tag", "t",
+    ]);
+    expect(benchArgs("p", ["T1/nominal@holdout"], 20, "t")).toEqual(["bench", "--policy", "p", "--tasks", "T1", "--chaos", "--n", "20", "--tag", "t"]);
+  });
+
+  it("maps per-seed rows to one 0/1 run per seed, checks them against the cell and the split's seeds, skips _meta", () => {
+    const rows = (seeds: number[], wins: number[]) => seeds.map((seed) => ({ seed, valid: true, success: wins.includes(seed), failure_mode: wins.includes(seed) ? null : "pushed_not_lifted" }));
+    const out = { T1: { nominal: { n: 3, success: 1, rows: rows([0, 1, 2], [1]) } }, _meta: { cost_usd: 2 } };
+    const runs = mapBench(out, { split: "dev", scenarios: ["T1/nominal"], tag: "g" });
+    expect(runs.map((r) => [r.runId, r.score, r.metrics?.failure_mode])).toEqual([["g/T1/nominal/s0", 0, "pushed_not_lifted"], ["g/T1/nominal/s1", 1, null], ["g/T1/nominal/s2", 0, "pushed_not_lifted"]]);
+    expect(() => mapBench({ T1: { nominal: { n: 3, success: 2, rows: rows([0, 1, 2], [1]) } } }, { split: "dev", scenarios: ["T1/nominal"], tag: "g" })).toThrow(/disagree/);
+    expect(() => mapBench({ T1: { nominal: { n: 1, success: 0, rows: rows([900000], []) } } }, { split: "dev", scenarios: ["T1/nominal"], tag: "g" })).toThrow(/outside the dev split/);
+    const held = mapBench({ T1: { nominal: { n: 1, success: 1, rows: rows([900000], [900000]) } } }, { split: "heldout", scenarios: ["T1/nominal@holdout"], tag: "f" });
+    expect(held.map((r) => r.scenarioId)).toEqual(["T1/nominal@holdout"]);
+    expect(() => mapBench({ T1: { nominal: { n: 1, success: 0, rows: rows([5], []) } } }, { split: "heldout", scenarios: ["T1/nominal@holdout"], tag: "f" })).toThrow(/outside the heldout/);
+  });
+
+  it("DODO_SEED_POLICY: the seed arm benches that checkpoint (no gen-data / train) and its bench cost counts", async () => {
+    const calls: string[][] = [];
+    const run = async (args: string[]) => {
+      calls.push(args);
+      return { T1: { nominal: { n: 2, success: 1, rows: [{ seed: 0, valid: true, success: true }, { seed: 1, valid: true, success: false }] } }, _meta: { cost_usd: 4 } };
+    };
+    const shell = { python: "python3", labDir: FAKE, run, seeds: { dev: 0 }, seedPolicy: "s3://ck/r2/final/" };
+    const req = { domain: domain("entropy"), candidate: { id: "g0", label: "seed", dir: FAKE, files: {} }, reps: 1, runDir: await mkdtemp(join(tmpdir(), "dodo-run-")), split: "dev", scenarios: ["T1/nominal"], tag: "g0-dev" } as EvaluateRequest;
+    const runs = await evaluateDodo(shell, req, 2);
+    expect(calls.map((c) => c[0])).toEqual(["bench"]);
+    expect(calls[0].slice(0, 3)).toEqual(["bench", "--policy", "s3://ck/r2/final/"]);
+    expect(calls[0]).toContain("--dev-seeds");
+    expect(runs.map((r) => r.metrics?.usd)).toEqual([4, 0]);
   });
 
   it("maps bench cells to one run per scenario, drops unrequested nominal, refuses the rest", () => {
@@ -302,8 +335,8 @@ describe("dodo e2e", () => {
     expect(splits).not.toContain("heldout");
     expect(splits.slice(0, 2)).toEqual(["dev", "guard"]);
     expect((await listAll(join(runDir, "evals"))).some((f) => f.includes("heldout"))).toBe(false);
-    // gen-data ran once per distinct sim block: the seed and wider-lighting (camera-noise-blur edits video_augmentation only)
-    expect((await readdir(join(runDir, "dodo-cache"))).filter((f) => /^data-[0-9a-f]+\.json$/.test(f))).toHaveLength(2);
+    // gen-data ran once per distinct sim block: the seed, recovery-demos and wider-lighting
+    expect((await readdir(join(runDir, "dodo-cache"))).filter((f) => /^data-[0-9a-f]+\.json$/.test(f))).toHaveLength(3);
     expect((await readdir(join(runDir, "dodo-cache"))).filter((f) => /^train-[0-9a-f]+\.json$/.test(f))).toHaveLength(3);
     expect(await listAll(lab)).toEqual(before);
     expect(await readFile(join(lab, RANDOMIZATION), "utf8")).toBe(beforeConfig);

@@ -33,6 +33,18 @@ there, unknown keys, and missing knobs. You may add or update `_note` strings in
   bumped mount. Each sigma <= its max.
 - `textures.enabled` true/false, `textures.tint` range in [0.6, 1.4]: stained bench tops and floors.
 
+- `recovery` (recovery demos; the teacher still labels every row with its own clean command):
+  - `dart.p` [0, 1] per episode, `dart.sigma_rad` [0, 0.03] per arm joint, `dart.tau_s` [0.05, 1]: correlated
+    noise on the EXECUTED arm targets during the approach (DART). The arm drifts off the plan and the recorded
+    action is the teacher's correction back. 0.01 rad is about 5 mm at the gripper.
+  - `nudge.p` [0, 1] per episode, `nudge.speed_mps` range in [0.02, 0.3]: the ball is bumped and rolls during the
+    approach (someone knocks the dish, the gripper grazes it); the teacher stops, waits and re-plans to where it is.
+  - `regrasp.max_tries` [0, 3]: after every lift the teacher checks the ball came up; on a miss it opens, looks
+    again and re-grasps from the ball's new pose. 0 = no check (failed grasps are just dropped from the data).
+  Recovery data teaches what to do OFF the perfect path (a pushed ball, a near miss). A policy whose failures
+  are pushes / missed lifts (see the failure modes in the dossier) lacks exactly this. Too much noise makes the
+  demos slow and messy and the teacher fails more (those episodes are dropped), so start moderate.
+
 `video_augmentation`:
 
 - `color_jitter`: `p`, `brightness`, `contrast`, `saturation` [0, 0.5] (factor from [1-x, 1+x]), `hue`
@@ -51,6 +63,8 @@ the dataset (cheaper); a `sim` change regenerates it.
 - The champion table gives per-scenario success over dev runs. Scenario ids are `T1/<condition>`: `nominal`
   plus perturbations from Felipe's chaos suite (a bump, a slippery ball, a cart off its mark, noisy cameras, ...).
   Each is one run over a fixed set of scenes, so a few episodes of difference is noise.
+- The failure modes per scenario say HOW the champion fails (e.g. `pushed_not_lifted`: it reaches the ball,
+  pushes it around and never lifts it). A failure mode is the strongest hint at the missing data.
 - Look for the conditions where success falls furthest below `nominal`. That gap points at an axis of
   variation the data does not cover. A drop on `nominal` itself after a widening means you went too far.
 - The "Sim vs real" section shows real-robot success and `gap` = sim - real when real evals exist. Then the gap
