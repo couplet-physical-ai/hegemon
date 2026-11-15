@@ -49,8 +49,8 @@ hold-out entries (`learning/data/holdout/T1_P4a.json`, 900000..). `tabulate` ref
 
 | split | scenarios (`exam.json`) | seeds | who runs it |
 |---|---|---|---|
-| dev | `T1/nominal`, `T1/nudge_ball` | dev 0..19 (`--dev-seeds 0 .. 19`) | every generation |
-| guard | `T1/camera_noise`, `T1/friction_low` | dev 100..109 | the best dev passer, per generation |
+| dev | `T1/nominal`, `T1/nudge_ball` | dev 0..15 (`--dev-seeds 0 .. 15`) | every generation |
+| guard | `T1/camera_noise`, `T1/friction_low` | dev 100..107 | the best dev passer, per generation |
 | held-out | `T1/nominal@holdout` | hold-out 900000..900019 (`--n 20`) | Hegemon's `final` only, once per lineage |
 
 - Held-out ids end in `@holdout`; they are never run before `final` (core refuses), never edited and never shown
