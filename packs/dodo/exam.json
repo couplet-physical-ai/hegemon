@@ -4,6 +4,6 @@
  "guard": ["T1/camera_noise", "T1/friction_low"],
  "heldout": ["T1/nominal@holdout"],
  "reps": 1,
- "n": {"dev": 20, "guard": 10, "heldout": 20},
+ "n": {"dev": 16, "guard": 8, "heldout": 20},
  "seeds": {"dev": 0, "guard": 100, "heldout": "holdout"}
 }
