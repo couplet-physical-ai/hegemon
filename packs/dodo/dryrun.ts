@@ -24,8 +24,13 @@ args = json.loads(sys.argv[1])
 import learning.arch.datagen.cli as G
 G.remote = lambda a: {"dataset": a.id, "s3": f"s3://dry-run/arch-bench/data/{a.id}/", "dry_run": {"config": a.config, "hours": a.hours, "box": a.box}}
 run = types.ModuleType("learning.arch.train.run")
-run.train = lambda data, rec, run_id, timeout_h: {"ckpt": f"s3://dry-run/arch-bench/ckpt/{run_id}/final/", "run_id": run_id, "cost_usd": 0, "dry_run": {"data": data, "recipe": rec}}
-run.bench = lambda policy, tasks, chaos, n, lanes, tag, ens, port0=8820: {t: {("nominal" if c == "none" else c): {"n": n, "success": 0, "invalid": 0} for c in chaos} for t in tasks}
+run.train = lambda data, rec, run_id, timeout_h, aug=None: {"ckpt": f"s3://dry-run/arch-bench/ckpt/{run_id}/final/", "run_id": run_id, "cost_usd": 0, "dry_run": {"data": data, "recipe": rec, "aug": aug}}
+def bench(policy, tasks, chaos, n, lanes, tag, ens, port0=8820, dev_seeds=None):
+    seeds = (dev_seeds or list(range(n))) if dev_seeds is not None else list(range(900000, 900000 + n))
+    rows = [{"seed": s, "valid": True, "success": False, "failure_mode": "dry_run"} for s in seeds]
+    return {**{t: {("nominal" if c == "none" else c): {"n": len(seeds), "success": 0, "invalid": 0, "rows": rows} for c in chaos} for t in tasks},
+            "_meta": {"cost_usd": 0, "split": "dev" if dev_seeds is not None else "holdout", "seeds": seeds, "lanes": lanes}}
+run.bench = bench
 sys.modules["learning.arch.train.run"] = run
 import learning.arch.train
 learning.arch.train.run = run
@@ -45,7 +50,7 @@ const run: Runner = async (args) => {
   return JSON.parse(await readFile(args[args.indexOf("--out") + 1], "utf8"));
 };
 
-const pack = dodoPack({ labDir, python, run });
+const pack = dodoPack({ labDir, python, run, seedPolicy: process.env.DODO_SEED_POLICY });
 const entropy = pack.domains.find((d) => d.name === "entropy")!;
 const current = { [RANDOMIZATION]: await readFile(join(labDir, RANDOMIZATION), "utf8") };
 validateEntropy(current, current);
@@ -79,5 +84,5 @@ try {
 for (const [split, tag] of [["dev", "g0-dev"], ["guard", "g0-guard"], ["heldout", "final-seed-heldout"]] as [Split, string][]) {
   console.log(`\n${split} (${pack.exam[split].join(", ")})`);
   const runs = await pack.evaluate({ domain: entropy, candidate: seed, split, scenarios: pack.exam[split], reps: 1, tag, runDir });
-  console.log(`  -> ${runs.length} runs: ${runs.map((r) => r.scenarioId).join(", ")}`);
+  console.log(`  -> ${runs.length} runs over ${[...new Set(runs.map((r) => r.scenarioId))].join(", ")}`);
 }

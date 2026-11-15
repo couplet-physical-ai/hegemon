@@ -113,6 +113,13 @@ export const ENTROPY_KNOBS: { sim: Spec; video_augmentation: Spec } = {
     light: { highbay_scale: [0.3, 2, "range"], cct_k: [2700, 7500, "range"] },
     camera_jitter: { praxis_top: jitter(0.04, 4), praxis_wrist: jitter(0.01, 3) },
     textures: { enabled: "bool", tint: [0.6, 1.4, "range"], materials: "fixed" },
+    // Recovery demos (datagen dr.py sample_recovery + teacher.Recovery): DART noise on the executed approach (the clean
+    // teacher target is the label), rolling bumps of the ball during the approach, grasp check + re-grasp on a miss.
+    recovery: {
+      dart: { p: P, sigma_rad: [0, 0.03, "num"], tau_s: [0.05, 1, "num"] },
+      nudge: { p: P, speed_mps: [0.02, 0.3, "range"] },
+      regrasp: { max_tries: [0, 3, "int"] },
+    },
     physics: "fixed",
   },
   video_augmentation: {
@@ -273,6 +280,10 @@ export type Runner = (args: string[]) => Promise<Obj>;
 export interface Shell {
   python: string;
   labDir: string;
+  /** Per split: the first dev seed (bench --dev-seeds) or "holdout" (exam.json `seeds`). */
+  seeds?: Partial<Record<Split, number | "holdout">>;
+  /** An existing checkpoint that stands in for the seed arm (DODO_SEED_POLICY): no gen-data / train for it. */
+  seedPolicy?: string;
   /** Replaces the real subprocess (tests, dry runs). */
   run?: Runner;
 }
@@ -303,7 +314,7 @@ function needString(o: Obj, key: string, what: string): string {
   return o[key] as string;
 }
 
-/** AWS cost a call reports (`train` has cost_usd; gen-data and bench report none yet: CONTRACT.md gaps). */
+/** AWS cost a call reports (`cost_usd` on gen-data, train and bench `_meta`). */
 const usdOf = (o: Obj): number => (typeof o.cost_usd === "number" && o.cost_usd >= 0 ? o.cost_usd : 0);
 
 /** Runs `make` once per cache file; returns the cached output and whether it ran now. */
@@ -334,11 +345,18 @@ async function withLabConfig<T>(labDir: string, text: string, call: () => Promis
   }
 }
 
-/** `bench` argv for one split: tasks and chaos conditions from the scenario ids (`<task>/<condition>`). */
-export function benchArgs(policy: string, scenarios: string[], n: number, tag: string): string[] {
+export const HOLDOUT_SUFFIX = "@holdout";
+const condition = (id: string) => id.split("/")[1].replace(HOLDOUT_SUFFIX, "");
+
+/**
+ * `bench` argv for one split: tasks and chaos conditions from the scenario ids (`<task>/<condition>[@holdout]`).
+ * seeds = the split's first dev seed (`--dev-seeds s..s+n-1`, never hold-out), or "holdout" (the first n hold-out entries).
+ */
+export function benchArgs(policy: string, scenarios: string[], n: number, tag: string, seeds: number | "holdout" = "holdout"): string[] {
   const tasks = [...new Set(scenarios.map((s) => s.split("/")[0]))];
-  const chaos = [...new Set(scenarios.map((s) => s.split("/")[1]))].filter((c) => c !== "nominal");
-  return ["bench", "--policy", policy, "--tasks", ...tasks, "--chaos", ...chaos, "--n", String(n), "--tag", tag];
+  const chaos = [...new Set(scenarios.map(condition))].filter((c) => c !== "nominal");
+  const dev = seeds === "holdout" ? [] : ["--dev-seeds", ...Array.from({ length: n }, (_, k) => String(seeds + k))];
+  return ["bench", "--policy", policy, "--tasks", ...tasks, "--chaos", ...chaos, "--n", String(n), ...dev, "--tag", tag];
 }
 
 const count = (x: unknown, what: string): number => {
@@ -347,15 +365,17 @@ const count = (x: unknown, what: string): number => {
 };
 
 /**
- * Strict mapping of `bench` output ({task: {condition: {n, success, ...}}}) to one RunScore per scenario.
+ * Strict mapping of `bench` output ({task: {condition: {n, success, rows?, ...}}, _meta?}) to RunScores: one per seed
+ * when the cell has per-seed `rows` (score 0/1, so the bootstrap resamples seeds), else one per scenario.
  * bench always runs nominal; a nominal cell outside the request is dropped, any other foreign cell is refused.
  */
 export function mapBench(out: Obj, req: Pick<EvaluateRequest, "split" | "scenarios" | "tag">): RunScore[] {
   const runs: RunScore[] = [];
   for (const [task, cells] of Object.entries(out)) {
+    if (task.startsWith("_")) continue; // _meta: cost, split, seeds
     if (!isObj(cells)) throw new Error(`dodo bench: "${task}" must map conditions to cells`);
     for (const [condition, cell] of Object.entries(cells)) {
-      const id = `${task}/${condition}`;
+      const id = `${task}/${condition}${req.split === "heldout" ? HOLDOUT_SUFFIX : ""}`;
       const what = `dodo bench ${id}`;
       if (!req.scenarios.includes(id)) {
         if (condition === "nominal") continue;
@@ -366,6 +386,26 @@ export function mapBench(out: Obj, req: Pick<EvaluateRequest, "split" | "scenari
       const success = count(cell.success, `${what}: success`);
       if (success > n) throw new Error(`${what}: success ${success} > n ${n}`);
       const score = n ? success / n : 0;
+      if (Array.isArray(cell.rows)) {
+        const rows = cell.rows as Obj[];
+        const ok = rows.filter((r) => r.valid === true);
+        if (ok.length !== n || ok.filter((r) => r.success === true).length !== success) {
+          throw new Error(`${what}: per-seed rows (${ok.length} valid, ${ok.filter((r) => r.success === true).length} successes) disagree with n ${n} / success ${success}`);
+        }
+        rows.forEach((r, k) => {
+          const seed = count(r.seed, `${what}: rows[${k}].seed`);
+          if ((req.split === "heldout") !== seed >= HELDOUT_SEED) throw new Error(`${what}: seed ${seed} is outside the ${req.split} split's seeds`);
+          runs.push({
+            scenarioId: id,
+            rep: k + 1,
+            runId: `${req.tag}/${id}/s${seed}`,
+            score: r.success === true ? 1 : 0,
+            valid: r.valid === true,
+            metrics: { sim: r.success === true ? 1 : 0, real: null, gap: null, n: 1, seed, failure_mode: typeof r.failure_mode === "string" ? r.failure_mode : null, usd: 0 },
+          });
+        });
+        continue;
+      }
       runs.push({
         scenarioId: id,
         rep: 1,
@@ -385,13 +425,20 @@ export async function evaluateDodo(shell: Shell, req: EvaluateRequest, n: number
   await mkdir(cache, { recursive: true });
   // The candidate's own files, else the lab's current ones (a recipe candidate keeps the lab's entropy).
   const at = (rel: string) => resolve(rel in req.candidate.files ? req.candidate.dir : shell.labDir, rel);
+  const outFile = (name: string) => join(cache, `${name}.out.json`);
+  const seedsOf = shell.seeds?.[req.split] ?? "holdout";
+  if (req.candidate.label === "seed" && shell.seedPolicy) {
+    // The seed arm is an existing checkpoint (DODO_SEED_POLICY, e.g. the current best ACT run): no gen-data / train.
+    const tag = `${req.tag}-${digest(JSON.stringify([req.scenarios, n, shell.seedPolicy, seedsOf])).slice(0, 6)}`;
+    const out = await callCli(shell, [...benchArgs(shell.seedPolicy, req.scenarios, n, tag, seedsOf), "--out", outFile(`bench-${tag}`)]);
+    return withUsd(mapBench(out, req), usdOf(isObj(out._meta) ? out._meta : {}));
+  }
   const config = await readFile(at(RANDOMIZATION), "utf8");
   const recipe = at(RECIPE);
   const hasRecipe = existsSync(recipe);
   const { video_augmentation: aug, ...simPart } = parseObject(RANDOMIZATION, config);
   // Data depends on everything but the video augmentation (applied by the trainer), so an aug-only edit reuses it.
   const dataKey = digest(JSON.stringify(simPart));
-  const outFile = (name: string) => join(cache, `${name}.out.json`);
   const gen = await cached(join(cache, `data-${dataKey}.json`), () =>
     withLabConfig(shell.labDir, config, () =>
       callCli(shell, ["gen-data", "--config", RANDOMIZATION, "--id", `hg_${dataKey}`, "--out", outFile(`data-${dataKey}`)])),
@@ -404,25 +451,32 @@ export async function evaluateDodo(shell: Shell, req: EvaluateRequest, n: number
   );
   const policy = needString(trained.out, "ckpt", "dodo train");
   // The tag names the box's run dir (and its plan.json cache): unique per arm, exam and policy.
-  const tag = `${req.tag}-${digest(JSON.stringify([req.scenarios, n, policy])).slice(0, 6)}`;
-  const out = await callCli(shell, [...benchArgs(policy, req.scenarios, n, tag), "--out", outFile(`bench-${tag}`)]);
-  const runs = mapBench(out, req);
+  const tag = `${req.tag}-${digest(JSON.stringify(seedsOf === "holdout" ? [req.scenarios, n, policy] : [req.scenarios, n, policy, seedsOf])).slice(0, 6)}`;
+  const out = await callCli(shell, [...benchArgs(policy, req.scenarios, n, tag, seedsOf), "--out", outFile(`bench-${tag}`)]);
   const upstream = (gen.fresh ? usdOf(gen.out) : 0) + (trained.fresh ? usdOf(trained.out) : 0);
-  if (runs.length > 0 && upstream > 0) runs[0].metrics = { ...runs[0].metrics, usd: (runs[0].metrics?.usd as number) + upstream };
+  return withUsd(mapBench(out, req), upstream + usdOf(isObj(out._meta) ? out._meta : {}));
+}
+
+/** A call's usd lands once, on the first run. */
+function withUsd(runs: RunScore[], usd: number): RunScore[] {
+  if (runs.length > 0 && usd > 0) runs[0].metrics = { ...runs[0].metrics, usd: (runs[0].metrics?.usd as number) + usd };
   return runs;
 }
 
 export interface DodoExam extends Exam {
-  /** Hold-out entries per split (`bench --n`, the first n of seeds 900000..). */
+  /** Seeds per split (`bench --n`): the first n dev seeds from seeds[split], or the first n hold-out entries. */
   n: Record<Split, number>;
+  /** Per split: the first dev seed (0..999) or "holdout". Held-out is "holdout"; dev and guard never are. */
+  seeds: Record<Split, number | "holdout">;
 }
 
 export function loadExam(): DodoExam {
   const raw = parseObject("packs/dodo/exam.json", readFileSync(join(PACK_DIR, "exam.json"), "utf8"));
   const list = (k: Split) => {
     const v = raw[k];
-    if (!Array.isArray(v) || v.length === 0 || !v.every((x) => typeof x === "string" && /^[A-Za-z0-9]+\/[a-z_]+$/.test(x))) {
-      throw new Error(`exam.json: ${k} must be a non-empty list of <task>/<condition> ids`);
+    const held = k === "heldout";
+    if (!Array.isArray(v) || v.length === 0 || !v.every((x) => typeof x === "string" && /^[A-Za-z0-9]+\/[a-z_]+$/.test(held ? x.replace(/@holdout$/, "") : x) && x.endsWith(HOLDOUT_SUFFIX) === held)) {
+      throw new Error(`exam.json: ${k} must be a non-empty list of <task>/<condition>${held ? "@holdout" : ""} ids`);
     }
     return v as string[];
   };
@@ -434,7 +488,17 @@ export function loadExam(): DodoExam {
   for (const split of ["dev", "guard", "heldout"] as const) {
     if (!isObj(n) || !Number.isInteger(n[split]) || n[split] < 1 || n[split] > 50) throw new Error(`exam.json: n.${split} must be an integer in [1, 50]`);
   }
-  return { ...exam, reps: 1, n };
+  const seeds = (raw.seeds ?? { dev: "holdout", guard: "holdout", heldout: "holdout" }) as Record<Split, number | "holdout">;
+  if (seeds.heldout !== "holdout") throw new Error("exam.json: seeds.heldout must be \"holdout\"");
+  for (const split of ["dev", "guard"] as const) {
+    const s = seeds[split];
+    if (s === "holdout") continue;
+    if (!Number.isInteger(s) || s < 0 || s + n[split] > 1000) throw new Error(`exam.json: seeds.${split} must be "holdout" or a dev seed with seed + n <= 1000`);
+  }
+  if (typeof seeds.dev === "number" && typeof seeds.guard === "number" && seeds.dev < seeds.guard + n.guard && seeds.guard < seeds.dev + n.dev) {
+    throw new Error("exam.json: dev and guard seeds overlap");
+  }
+  return { ...exam, reps: 1, n, seeds };
 }
 
 // ---------------------------------------------------------------- offline drafts
@@ -462,6 +526,13 @@ export function scriptedDraft(domain: Domain, champion: Files, count: number, ge
   const k = Math.max(1, generation);
   if (domain.name === "entropy") {
     return edits(RANDOMIZATION, champion, [
+      ["recovery-demos", "Policies push the ball and never re-grasp: no demo shows a recovery. Add DART noise on a third of the approaches and bump the ball in a few, with the re-grasp teacher on.", (c) => {
+        const r = c.sim.recovery;
+        r.dart.p = clamp(0.3 * k, 0, 1);
+        r.dart.sigma_rad = clamp(0.01 * k, 0, 0.03);
+        r.nudge.p = clamp(0.15 * k, 0, 1);
+        r.regrasp.max_tries = 2;
+      }],
       ["wider-lighting", "The high-bay gets dimmed and the door lets in warm or cold light; widen the light level and colour temperature and the brightness jitter.", (c) => {
         const l = c.sim.light;
         l.highbay_scale = [clamp(l.highbay_scale[0] - 0.1 * k, 0.3, 2), clamp(l.highbay_scale[1] + 0.1 * k, 0.3, 2)];
@@ -513,11 +584,11 @@ export function scriptedDraft(domain: Domain, champion: Files, count: number, ge
 
 // ---------------------------------------------------------------- the pack
 
-export function dodoPack(options: { labDir?: string; python?: string; run?: Runner } = {}): Pack {
+export function dodoPack(options: { labDir?: string; python?: string; run?: Runner; seedPolicy?: string } = {}): Pack {
   const labDir = resolve(options.labDir ?? join(PACK_DIR, "fake"));
-  const shell: Shell = { labDir, python: options.python ?? "python3", run: options.run };
+  const { n, seeds, ...exam } = loadExam();
+  const shell: Shell = { labDir, python: options.python ?? "python3", run: options.run, seeds, seedPolicy: options.seedPolicy || undefined };
   const skill = (name: string) => join(PACK_DIR, "domains", name, "SKILL.md");
-  const { n, ...exam } = loadExam();
   return {
     name: "dodo",
     dir: PACK_DIR,
@@ -536,7 +607,18 @@ export function dodoPack(options: { labDir?: string; python?: string; run?: Runn
     frozen: [join(PACK_DIR, "exam.json"), ...SCORER.map((p) => join(labDir, p))],
     evaluate: (req) => evaluateDodo(shell, req, n[req.split]),
     async dossier({ championRuns }) {
-      const lines = ["## Sim vs real (champion, dev)", ""];
+      const lines = ["## Failure modes (champion, dev; per scenario, failed runs)", ""];
+      const fails = new Map<string, Map<string, number>>();
+      for (const r of championRuns) {
+        const mode = r.metrics?.failure_mode;
+        if (r.score >= 1 || typeof mode !== "string") continue;
+        const m = fails.get(r.scenarioId) ?? new Map<string, number>();
+        m.set(mode, (m.get(mode) ?? 0) + 1);
+        fails.set(r.scenarioId, m);
+      }
+      if (fails.size === 0) lines.push("(none recorded)");
+      for (const [id, m] of [...fails].sort()) lines.push(`- ${id}: ${[...m].sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} x${v}`).join(", ")}`);
+      lines.push("", "## Sim vs real (champion, dev)", "");
       const real = championRuns.filter((r) => typeof r.metrics?.real === "number");
       if (real.length === 0) lines.push("No real-robot evals yet: every score is sim success and the sim-to-real gap is unmeasured.");
       else {
@@ -551,5 +633,5 @@ export function dodoPack(options: { labDir?: string; python?: string; run?: Runn
 }
 
 export default function pack(): Pack {
-  return dodoPack({ labDir: process.env.DODO_LAB_DIR, python: process.env.DODO_PYTHON });
+  return dodoPack({ labDir: process.env.DODO_LAB_DIR, python: process.env.DODO_PYTHON, seedPolicy: process.env.DODO_SEED_POLICY });
 }

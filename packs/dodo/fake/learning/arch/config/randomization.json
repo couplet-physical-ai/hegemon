@@ -77,6 +77,24 @@
         "floor"
       ]
     },
+    "recovery": {
+      "_note": "recovery demos (learning/arch/datagen/dr.py sample_recovery + teacher.Recovery). dart: per-episode prob p of Ornstein-Uhlenbeck noise (stationary sigma_rad per arm joint, time constant tau_s) on the EXECUTED targets during the approach; the clean teacher target is the recorded action. nudge: per-episode prob p of a rolling bump of the ball (speed_mps) during the approach; the teacher holds, waits 0.7 s and re-plans from where the arm is. regrasp.max_tries: grasp check after every lift (ball up >= 3 cm and fingers not closed past the ball), re-grasp from the ball's new pose on a miss. All off (p = 0) = the plain privileged teacher plus the grasp check.",
+      "dart": {
+        "p": 0.0,
+        "sigma_rad": 0.0,
+        "tau_s": 0.3
+      },
+      "nudge": {
+        "p": 0.0,
+        "speed_mps": [
+          0.05,
+          0.15
+        ]
+      },
+      "regrasp": {
+        "max_tries": 2
+      }
+    },
     "physics": {
       "_note": "must match the lab stage (docs/README.md Physics); asserted at start",
       "solver": "TGS",

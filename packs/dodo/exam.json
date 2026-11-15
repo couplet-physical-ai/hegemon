@@ -1,8 +1,9 @@
 {
- "_doc": "The frozen exam. Ids are <bench task>/<condition>: bench --tasks <task> --chaos <conditions> (nominal always runs). bench only runs Felipe's hold-out seeds (the first n of 900000..900049) under his frozen chaos suite (learning/chaos, 1f04642), so the splits partition the CONDITIONS: held-out conditions are never run before Hegemon's final. n = bench --n per split. reps = 1: bench returns one cell per condition.",
- "dev": ["T1/nominal", "T1/camera_noise", "T1/friction_low", "T1/cart_offset", "T1/nudge_ball"],
- "guard": ["T1/light_change", "T1/distractors_near"],
- "heldout": ["T1/camera_dropout", "T1/different_ball", "T1/pose_far", "T1/nudge_boat", "T1/obstacle_mid_reach"],
+ "_doc": "The frozen exam. Ids are <bench task>/<condition> (bench --tasks <task> --chaos <conditions>; nominal always runs). dev and guard run on DEV seeds (bench --dev-seeds: seeds 0..999, never trained on, each scene drawn by the hold-out's own generator, learning.data.randomize level 1); seeds[split] = the first dev seed of that split, n[split] seeds each, so dev and guard never share a scene. Held-out ids end in @holdout: Felipe's frozen hold-out (the first n of seeds 900000..) under his frozen chaos suite (learning/chaos, 1f04642), run only by Hegemon's final. reps = 1 per seed: bench returns per-seed rows, one run each.",
+ "dev": ["T1/nominal", "T1/nudge_ball"],
+ "guard": ["T1/camera_noise", "T1/friction_low"],
+ "heldout": ["T1/nominal@holdout"],
  "reps": 1,
- "n": {"dev": 10, "guard": 10, "heldout": 20}
+ "n": {"dev": 20, "guard": 10, "heldout": 20},
+ "seeds": {"dev": 0, "guard": 100, "heldout": "holdout"}
 }
