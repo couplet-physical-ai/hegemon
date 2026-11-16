@@ -162,7 +162,7 @@ describe("dodo validators", () => {
     for (const id of all) expect(known).toContain(id.split("/")[1].replace("@holdout", ""));
     expect(exam.dev).toContain("T1/nominal");
     expect(exam.heldout.every((id) => id.endsWith("@holdout"))).toBe(true);
-    expect(exam.n).toEqual({ dev: 16, guard: 8, heldout: 20 });
+    expect(exam.n).toEqual({ dev: 48, guard: 8, heldout: 20 });
     expect(exam.seeds).toEqual({ dev: 0, guard: 100, heldout: "holdout" });
     const pack = dodoPack({ labDir: "/lab" });
     expect(pack.exam.reps).toBe(1);
