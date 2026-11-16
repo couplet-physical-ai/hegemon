@@ -24,7 +24,7 @@ import { assertDomainFiles, assertNoHeldout, examDigest, examLeaks, loadDomainFi
 import { tryAppendLedgerEvents } from "./ledger.ts";
 import type { CandidateRef, Domain, Files, MemoryEntry, Pack, PromotionRule, RunScore, Split } from "./pack.ts";
 import { appendSpend, spendTotal } from "./spend.ts";
-import { categoryMeans, compare, DEFAULT_PROMOTION, guardGate, objective, scoreMean, selectionGate, type Comparison } from "./stats.ts";
+import { categoryMeans, compare, DEFAULT_PROMOTION, gainPassed, guardGate, objective, scoreMean, selectionGate, type Comparison } from "./stats.ts";
 
 export interface State {
   pack: string;
@@ -53,6 +53,7 @@ export interface Context {
 export function makeContext(pack: Pack, domainName: string, runDir: string, log?: (line: string) => void): Context {
   const domain = pack.domains.find((d) => d.name === domainName);
   if (!domain) throw new Error(`pack ${pack.name} has no domain "${domainName}" (has: ${pack.domains.map((d) => d.name).join(", ")})`);
+  if (domain.overrides) pack = { ...pack, ...domain.overrides };
   return {
     pack,
     domain,
@@ -420,8 +421,10 @@ export interface FinalResult {
  * The lineage's one held-out touch: champion on dev + guard + held-out, the
  * seed on held-out, one pass. Requires ADOPTION-RULE.md in the run dir before
  * it starts. Criteria (lineage 21's rule, generic): dev gain CI90 > 0 vs the
- * seed's gen-0 runs; guard >= seed guard - adoptGuardTol; held-out score >=
- * the seed's; no held-out category below the seed's by more than dropTol.
+ * seed's gen-0 runs, by the selection gate's own test (the one-sided lower
+ * bound > 0, #emu-xd6); guard >= seed guard - adoptGuardTol; held-out score
+ * >= the seed's; no held-out category below the seed's by more than dropTol;
+ * plus the pack's finalCriteria.
  */
 export async function finalPass(ctx: Context, adoptGuardTol?: number): Promise<FinalResult> {
   const state = await loadState(ctx);
@@ -454,13 +457,17 @@ export async function finalPass(ctx: Context, adoptGuardTol?: number): Promise<F
   const sh = categoryMeans(seedHeld);
   const dropTol = ctx.rule.dropTol ?? 0;
   const criteria: FinalResult["criteria"] = {
-    dev_gain: { pass: dev.objective.ci90[0] > 0, detail: `delta ${dev.objective.delta}, CI90 ${dev.objective.ci90.join("..")}` },
+    dev_gain: {
+      pass: gainPassed(dev),
+      detail: `delta ${dev.objective.delta}, one-sided ${Math.round(ctx.rule.confidence * 100)}% lower bound ${dev.objective.lower} (CI90 ${dev.objective.ci90.join("..")})`,
+    },
     guard: { pass: scoreMean(champGuard) >= seedGuard - tol, detail: `${scoreMean(champGuard).toFixed(4)} vs seed ${seedGuard.toFixed(4)} - ${tol}` },
     heldout_score: { pass: scoreMean(champHeld) >= scoreMean(seedHeld), detail: `${scoreMean(champHeld).toFixed(4)} vs seed ${scoreMean(seedHeld).toFixed(4)}` },
     heldout_categories: {
       pass: Object.keys(ch).every((c) => ch[c] >= sh[c] - dropTol),
       detail: Object.keys(ch).map((c) => `${c} ${ch[c].toFixed(2)} vs ${sh[c].toFixed(2)}`).join(", ") || "(no categories)",
     },
+    ...ctx.pack.finalCriteria?.({ champHeld, seedHeld }),
   };
   const result: FinalResult = {
     rule: { path: rulePath, sha256: createHash("sha256").update(ruleText).digest("hex"), registeredAt },

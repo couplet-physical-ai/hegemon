@@ -45,6 +45,8 @@ export interface Domain {
   applyNotes?: string;
   /** Set when `apply` must be refused here (e.g. its deeper gates still run elsewhere): the reason. */
   proposeOnly?: string;
+  /** A domain with its own exam / evaluator / rules: these replace the pack's for this domain (makeContext). */
+  overrides?: Partial<Pick<Pack, "exam" | "promotion" | "objective" | "frozen" | "evaluate" | "dossier" | "lint" | "screen" | "scriptedDraft" | "finalCriteria">>;
 }
 
 /** One scored run of one candidate. */
@@ -136,6 +138,8 @@ export interface Pack {
   lint?(candidate: Files, champion: Files, domain: Domain): string[];
   /** Advisory pre-evaluation screen: ids to keep (others skip evaluation). */
   screen?(candidates: CandidateRef[], champion: CandidateRef, generation: number): Promise<string[]>;
+  /** Extra adoption criteria for `final` (e.g. no suite drops more than 2 cells on held-out); all must pass. */
+  finalCriteria?(arms: { champHeld: RunScore[]; seedHeld: RunScore[] }): Record<string, { pass: boolean; detail: string }>;
   /** Deterministic offline drafts for smoke tests (`--drafter scripted`). */
   scriptedDraft?(domain: Domain, champion: Files, count: number, generation: number): DraftedCandidate[];
 }

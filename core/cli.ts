@@ -97,7 +97,7 @@ async function main(): Promise<void> {
       generations: Number(flag("generations", "1")),
       count: Number(flag("candidates", "2")),
       model: model(ctx, () => "gen"),
-      screen: screenCmd ? commandScreen(screenCmd, ctx.domain, runDir) : pack.screen?.bind(pack),
+      screen: screenCmd ? commandScreen(screenCmd, ctx.domain, runDir) : ctx.pack.screen?.bind(ctx.pack),
       maxUsd: flag("max-usd") ? Number(flag("max-usd")) : undefined,
       bar: flag("bar") ? Number(flag("bar")) : undefined,
     });
