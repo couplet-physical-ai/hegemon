@@ -317,6 +317,11 @@ export async function runGeneration(ctx: Context, state: State, options: Generat
     devRuns.set(c.id, valid(runs));
     const cmp = compare(valid(runs), state.championRuns, ctx.rule);
     const gate = selectionGate(cmp, ctx.rule);
+    const extra = ctx.pack.gate?.(valid(runs), state.championRuns, { phase: "selection", split: "dev", rule: ctx.rule }) ?? [];
+    if (extra.length > 0) {
+      gate.reasons.push(...extra);
+      gate.passed = false;
+    }
     record.candidates.push({ id: c.id, label: c.label, compare: cmp, gate: gate.reasons, passed: gate.passed });
     ctx.log(
       `gen ${n} ${c.id}: objective ${cmp.objective.cand} vs ${cmp.objective.champ} (delta ${cmp.objective.delta}, lower ${cmp.objective.lower}); ${gate.passed ? "PASS" : `fail (${gate.reasons.join("; ")})`}`,
@@ -453,8 +458,13 @@ export async function finalPass(ctx: Context, adoptGuardTol?: number): Promise<F
   const ch = categoryMeans(champHeld);
   const sh = categoryMeans(seedHeld);
   const dropTol = ctx.rule.dropTol ?? 0;
+  // One statistic for gate and final: the same one-sided lower bound at rule.confidence the selection gate uses
+  // (the dodo round-2 bug: a one-sided gate passed +0.01, a two-sided final CI90 read -0.021 on the same data).
   const criteria: FinalResult["criteria"] = {
-    dev_gain: { pass: dev.objective.ci90[0] > 0, detail: `delta ${dev.objective.delta}, CI90 ${dev.objective.ci90.join("..")}` },
+    dev_gain: {
+      pass: selectionGate(dev, { ...ctx.rule, dropTol: undefined, scoreTol: undefined }).passed,
+      detail: `delta ${dev.objective.delta}, one-sided ${Math.round(ctx.rule.confidence * 100)}% lower ${dev.objective.lower} (CI90 ${dev.objective.ci90.join("..")})`,
+    },
     guard: { pass: scoreMean(champGuard) >= seedGuard - tol, detail: `${scoreMean(champGuard).toFixed(4)} vs seed ${seedGuard.toFixed(4)} - ${tol}` },
     heldout_score: { pass: scoreMean(champHeld) >= scoreMean(seedHeld), detail: `${scoreMean(champHeld).toFixed(4)} vs seed ${scoreMean(seedHeld).toFixed(4)}` },
     heldout_categories: {
@@ -462,6 +472,12 @@ export async function finalPass(ctx: Context, adoptGuardTol?: number): Promise<F
       detail: Object.keys(ch).map((c) => `${c} ${ch[c].toFixed(2)} vs ${sh[c].toFixed(2)}`).join(", ") || "(no categories)",
     },
   };
+  if (ctx.pack.gate) {
+    const devGate = ctx.pack.gate(champDev, state.seed.devRuns, { phase: "final", split: "dev", rule: ctx.rule });
+    const heldGate = ctx.pack.gate(champHeld, seedHeld, { phase: "final", split: "heldout", rule: ctx.rule });
+    criteria.pack_dev = { pass: devGate.length === 0, detail: devGate.join("; ") || "ok" };
+    criteria.pack_heldout = { pass: heldGate.length === 0, detail: heldGate.join("; ") || "ok" };
+  }
   const result: FinalResult = {
     rule: { path: rulePath, sha256: createHash("sha256").update(ruleText).digest("hex"), registeredAt },
     arms: { "champ-dev": arm(champDev), "champ-guard": arm(champGuard), "champ-heldout": arm(champHeld), "seed-heldout": arm(seedHeld) },

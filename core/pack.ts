@@ -96,6 +96,18 @@ export interface PromotionRule {
   guardTol: number;
   /** Generations without a promotion before the lineage stops. */
   plateau: number;
+  /**
+   * Paired cells: runs are matched by (scenarioId, rep) and resampled together (both arms valid on the same
+   * cell). Use when a rep is a shared cell (same seed / world for both arms), not an independent repeat.
+   */
+  paired?: boolean;
+}
+
+/** Where a pack gate is asked: the dev selection gate, or the final's dev / held-out comparison. */
+export interface GateContext {
+  phase: "selection" | "final";
+  split: Split;
+  rule: PromotionRule;
 }
 
 export interface MemoryEntry {
@@ -134,6 +146,12 @@ export interface Pack {
   dossier?(context: DossierContext): Promise<string>;
   /** Exam leakage or other content checks; returns problems (empty = clean). */
   lint?(candidate: Files, champion: Files, domain: Domain): string[];
+  /**
+   * Extra pre-registered gates beyond the objective (e.g. no drop in a secondary metric, a latency ceiling):
+   * reasons the candidate fails, empty = pass. Applied in the dev selection gate and again, with the same code,
+   * in `final` (champion vs seed on dev and on held-out), so gate and final use one rule.
+   */
+  gate?(candidate: RunScore[], incumbent: RunScore[], context: GateContext): string[];
   /** Advisory pre-evaluation screen: ids to keep (others skip evaluation). */
   screen?(candidates: CandidateRef[], champion: CandidateRef, generation: number): Promise<string[]>;
   /** Deterministic offline drafts for smoke tests (`--drafter scripted`). */

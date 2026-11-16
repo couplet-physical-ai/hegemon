@@ -79,8 +79,9 @@ export function compare(cand: RunScore[], champ: RunScore[], rule: PromotionRule
     for (const r of runs) by.set(r.scenarioId, [...(by.get(r.scenarioId) ?? []), r]);
     return by;
   };
-  const cs = group(cand.filter((r) => r.valid));
-  const hs = group(champ.filter((r) => r.valid));
+  let cs = group(cand.filter((r) => r.valid));
+  let hs = group(champ.filter((r) => r.valid));
+  if (rule.paired) [cs, hs] = pairByRep(cs, hs);
   const scenarios = [...cs.keys()].filter((s) => hs.has(s)).sort();
   if (scenarios.length === 0) throw new Error("compare: the two arms share no scored scenario");
   const cap = rule.cap ?? Number.POSITIVE_INFINITY;
@@ -88,8 +89,25 @@ export function compare(cand: RunScore[], champ: RunScore[], rule: PromotionRule
   const draw = (rows: RunScore[]) => rows.map(() => rows[Math.floor(random() * rows.length)]);
   const diffs: number[] = [];
   for (let i = 0; i < rule.resamples; i += 1) {
-    const a = scenarios.flatMap((s) => draw(cs.get(s) ?? []));
-    const b = scenarios.flatMap((s) => draw(hs.get(s) ?? []));
+    let a: RunScore[];
+    let b: RunScore[];
+    if (rule.paired) {
+      // Paired: one draw of cell indices per scenario, applied to both arms (cells matched by rep).
+      a = [];
+      b = [];
+      for (const s of scenarios) {
+        const ca = cs.get(s) ?? [];
+        const cb = hs.get(s) ?? [];
+        for (let j = 0; j < ca.length; j += 1) {
+          const k = Math.floor(random() * ca.length);
+          a.push(ca[k]);
+          b.push(cb[k]);
+        }
+      }
+    } else {
+      a = scenarios.flatMap((s) => draw(cs.get(s) ?? []));
+      b = scenarios.flatMap((s) => draw(hs.get(s) ?? []));
+    }
     diffs.push(objective(a, cap) - objective(b, cap));
   }
   diffs.sort((x, y) => x - y);
@@ -112,6 +130,27 @@ export function compare(cand: RunScore[], champ: RunScore[], rule: PromotionRule
     scenarios,
     n: [a.length, b.length],
   };
+}
+
+/**
+ * Paired cells: keep only (scenario, rep) present and valid in both arms, sorted by rep, so index k of a
+ * scenario is the same cell in both arms (one statistic over matched cells, the ADOPTION-RULE's pairing).
+ */
+export function pairByRep(
+  cs: Map<string, RunScore[]>,
+  hs: Map<string, RunScore[]>,
+): [Map<string, RunScore[]>, Map<string, RunScore[]>] {
+  const a = new Map<string, RunScore[]>();
+  const b = new Map<string, RunScore[]>();
+  for (const [s, rows] of cs) {
+    const other = new Map((hs.get(s) ?? []).map((r) => [r.rep, r] as const));
+    const mine = new Map(rows.map((r) => [r.rep, r] as const));
+    const reps = [...mine.keys()].filter((k) => other.has(k)).sort((x, y) => x - y);
+    if (reps.length === 0) continue;
+    a.set(s, reps.map((k) => mine.get(k) as RunScore));
+    b.set(s, reps.map((k) => other.get(k) as RunScore));
+  }
+  return [a, b];
 }
 
 export interface GateVerdict {
