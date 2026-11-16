@@ -62,3 +62,28 @@ describe("the paired bootstrap gate", () => {
     expect(() => compare([run("a", 1, 1)], [run("b", 1, 1)], rule)).toThrow(/share no scored scenario/);
   });
 });
+
+describe("paired cells (rule.paired)", () => {
+  // Two arms on the same 8 cells per scenario: the candidate wins 3 cells, loses none; between-cell variance is
+  // large (some cells are hard for both). An unpaired bootstrap drowns the gain in that variance; the paired one
+  // resamples the same cells for both arms and sees a consistent gain.
+  const cells = (s: string, scores: number[]) => scores.map((score, rep) => run(s, rep, score));
+  const champ = [...cells("a", [1, 1, 1, 0, 0, 0, 1, 0]), ...cells("b", [1, 0, 1, 0, 1, 0, 1, 0])];
+  const cand = [...cells("a", [1, 1, 1, 1, 1, 0, 1, 1]), ...cells("b", [1, 0, 1, 0, 1, 0, 1, 0])];
+  const base = { ...DEFAULT_PROMOTION, resamples: 4000 };
+
+  it("resamples matched cells together, which resolves a consistent paired gain", () => {
+    const unpaired = compare(cand, champ, base);
+    const paired = compare(cand, champ, { ...base, paired: true });
+    expect(paired.objective.delta).toBeCloseTo(unpaired.objective.delta, 6);
+    expect(paired.objective.lower).toBeGreaterThan(0);
+    expect(unpaired.objective.lower).toBeLessThanOrEqual(0);
+    expect(compare(cand, champ, { ...base, paired: true })).toEqual(paired);
+  });
+
+  it("keeps only cells valid in both arms", () => {
+    const champMissing = champ.map((r) => (r.scenarioId === "a" && r.rep === 3 ? { ...r, valid: false } : r));
+    const c = compare(cand, champMissing, { ...base, paired: true });
+    expect(c.n).toEqual([15, 15]);
+  });
+});

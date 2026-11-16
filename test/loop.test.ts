@@ -77,6 +77,39 @@ describe("the loop", () => {
     expect((await readLedger(runDir)).map((e) => e.kind)).toContain("lineage-adopted");
   });
 
+  it("final decides dev_gain with the gate's own statistic, and runs the pack gate on dev and held-out", async () => {
+    const { pack, runDir, ctx, model } = await setup(true);
+    const seen: string[] = [];
+    pack.gate = (_cand, _inc, gctx) => {
+      seen.push(`${gctx.phase}:${gctx.split}`);
+      return gctx.split === "heldout" ? ["held-out secondary metric fell"] : [];
+    };
+    await climb(ctx, { generations: 1, count: 2, model });
+    expect(seen.filter((s) => s === "selection:dev").length).toBeGreaterThan(0);
+    await writeFile(join(runDir, "ADOPTION-RULE.md"), "adopt if every criterion holds\n");
+    const result = await finalPass(ctx);
+    const { compare, selectionGate } = await import("../core/stats.ts");
+    const state = await loadState(ctx);
+    const champDev = JSON.parse(await readFile(join(runDir, "evals", "final-champ-dev.json"), "utf8"));
+    const same = selectionGate(compare(champDev, state!.seed.devRuns, ctx.rule), { ...ctx.rule, dropTol: undefined, scoreTol: undefined });
+    expect(result.criteria.dev_gain.pass).toBe(same.passed);
+    expect(result.criteria.dev_gain.detail).toMatch(/one-sided 90% lower/);
+    expect(result.criteria.pack_dev.pass).toBe(true);
+    expect(result.criteria.pack_heldout.pass).toBe(false);
+    expect(result.adopt).toBe(false);
+    expect(seen).toContain("final:heldout");
+  });
+
+  it("a pack gate reason fails selection", async () => {
+    const { pack, ctx, model } = await setup(true);
+    pack.gate = () => ["assisted success fell"];
+    const state = await startLineage(ctx);
+    const record = await runGeneration(ctx, state, { count: 2, model });
+    expect(record.candidates.every((c) => !c.passed)).toBe(true);
+    expect(record.candidates[0].gate?.join()).toMatch(/assisted success fell/);
+    expect(record.winner).toBeNull();
+  });
+
   it("refuses to climb an instrument domain; proposals are additive and reviewable", async () => {
     const { pack, runDir } = await setup();
     const ictx = makeContext(pack, "bench", runDir, () => undefined);
