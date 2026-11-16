@@ -9,11 +9,38 @@ Hegemon edits its configs so trained policies survive real-world variation.
 | `entropy` | student | `sim` + `video_augmentation` of `learning/arch/config/randomization.json` |
 | `training-recipe` | student | `learning/arch/config/train.json` (ACT recipe overrides for `train --recipe`) |
 | `benchmark` | instrument, propose-only | new `chaos-*.json` proposals for Felipe (his chaos suite is frozen) |
+| `jerma` | student, own exam | Jerma's code (`core.py`, `policy.py`, `hook.py` of `learning/arch/brain/`): a code-only policy raced on Felipe's cells |
 
 Score = bench success (`success / n`) per condition. The exam is `exam.json`: dev and guard run on dev seeds (0..999, one 0/1 run per seed), held-out
 on Felipe's hold-out seeds, only in `final`.
 The CLI mapping, the scorer files frozen into the exam digest and the pipeline's gaps are in
 [CONTRACT.md](CONTRACT.md).
+
+## Jerma (domain `jerma`)
+
+Jerma is our code-only robot policy (no LLM at run time; code ids `brain` / ESV). It competes with Felipe's agent stack
+Jane (Scripted + Jev, improved by his loop Rooster) on Felipe's own cells. The domain brings its own exam and rules
+(`jerma.ts`, core `Domain.overrides`):
+
+- artifact: a directory, a candidate copy of the lab's `learning/arch/brain/`; the drafter edits `core.py`, `policy.py`,
+  `hook.py`; everything else in it (race.py, vs.py, scorers, tests) is frozen into the exam digest.
+- exam `exam-jerma.json`: P4a x 21 conditions, one run per cell; dev = train seeds 940000-940003 (84), guard =
+  940004-940005 (42), held-out = validation 930000-930004 (105, ids marked `@holdout`). Seeds 900000-929999 never run.
+- evaluate: `python -m learning.arch.brain.race bench` in the lab dir ([CONTRACT](CONTRACT.md#jerma-racepy)); the seed's
+  held-out row is the pre-registered run (`JERMA_SEED_VAL_RUNS`, pulled run dirs), never re-run.
+- static screen (lint, the drafter repairs): no ground truth, chaos plan, referee, harness / Jane internals, network,
+  LLM client or process spawn, no new 9xxxxx seed numbers. Screen: `pytest learning/arch/brain/tests` passes on the
+  candidate tree (`DODO_PYTHON` needs numpy + pytest). Gate: paired cell bootstrap, one-sided 90 % lower bound > 0;
+  guard within 0.10; final also needs no suite to drop more than 2 cells.
+
+```bash
+# offline: the fake race CLI in packs/dodo/fake/learning/arch/brain/race.py
+(cd packs/dodo/fake && python3 -m learning.arch.brain.race bench --tree . --split val --tag prereg --final --out /tmp/prereg.json)
+JERMA_SEED_VAL_RUNS=/tmp/prereg.json.run DODO_PYTHON=/tmp/archvenv/bin/python \
+  node core/cli.ts run --pack packs/dodo --domain jerma --out .runs/jerma-smoke --generations 1 --candidates 2 --drafter scripted
+```
+
+The real round p1 (needs a go): `~/exowatt/_work/arch-bench/hegemon-runs/p1/README.md`.
 
 ## Smoke run (offline, free)
 

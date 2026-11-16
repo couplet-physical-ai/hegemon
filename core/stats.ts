@@ -4,8 +4,11 @@
  *
  * Both arms run the same scenarios. Each resample redraws every scenario's
  * runs with replacement inside that scenario, per arm, and recomputes the
- * objective difference (candidate - champion). The candidate passes only if
- * the one-sided lower quantile (1 - confidence) is above 0.
+ * objective difference (candidate - champion). When every scenario holds ONE
+ * run per arm (a cell: e.g. one seed x one condition), there is nothing to
+ * redraw inside it, so the resample draws cells instead, paired (the same
+ * cells for both arms). The candidate passes only if the one-sided lower
+ * quantile (1 - confidence) is above 0: selection and `final` use this test.
  *
  * Objective: with per-category scores, the mean over categories of
  * min(category mean, cap) (raising a weak category counts, pushing a strong
@@ -85,11 +88,13 @@ export function compare(cand: RunScore[], champ: RunScore[], rule: PromotionRule
   if (scenarios.length === 0) throw new Error("compare: the two arms share no scored scenario");
   const cap = rule.cap ?? Number.POSITIVE_INFINITY;
   const random = seededRandom(`${rule.seed}:${scenarios.join(",")}`);
-  const draw = (rows: RunScore[]) => rows.map(() => rows[Math.floor(random() * rows.length)]);
+  const draw = <T>(rows: T[]) => rows.map(() => rows[Math.floor(random() * rows.length)]);
+  const cells = scenarios.every((s) => cs.get(s)?.length === 1 && hs.get(s)?.length === 1);
   const diffs: number[] = [];
   for (let i = 0; i < rule.resamples; i += 1) {
-    const a = scenarios.flatMap((s) => draw(cs.get(s) ?? []));
-    const b = scenarios.flatMap((s) => draw(hs.get(s) ?? []));
+    const picked = cells ? draw(scenarios) : scenarios;
+    const a = picked.flatMap((s) => (cells ? (cs.get(s) ?? []) : draw(cs.get(s) ?? [])));
+    const b = picked.flatMap((s) => (cells ? (hs.get(s) ?? []) : draw(hs.get(s) ?? [])));
     diffs.push(objective(a, cap) - objective(b, cap));
   }
   diffs.sort((x, y) => x - y);
@@ -119,10 +124,13 @@ export interface GateVerdict {
   reasons: string[];
 }
 
+/** The one gain test (selection and `final`'s dev_gain): the paired bootstrap's one-sided lower bound > 0. */
+export const gainPassed = (cmp: Comparison): boolean => cmp.objective.lower > 0;
+
 /** Selection gate on dev: significant objective gain, no category drop, no score regression. */
 export function selectionGate(cmp: Comparison, rule: PromotionRule): GateVerdict {
   const reasons: string[] = [];
-  if (!(cmp.objective.lower > 0)) reasons.push(`objective lower bound ${cmp.objective.lower} <= 0`);
+  if (!gainPassed(cmp)) reasons.push(`objective lower bound ${cmp.objective.lower} <= 0`);
   if (rule.dropTol !== undefined) {
     for (const [c, v] of Object.entries(cmp.categories)) {
       if (v.delta < -rule.dropTol) reasons.push(`${c} fell ${v.delta} (> ${rule.dropTol})`);

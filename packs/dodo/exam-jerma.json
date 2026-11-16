@@ -1,0 +1,17 @@
+{
+  "_doc": "Jerma exam (HEGEMON_PLAN.md): Felipe's E1 pools, task P4a, 21 conditions (nominal, 11 chaos v1, the 9 chaos v2 classes paired with P4a outside the held-out families), one run per cell. Cell id = <suite>/<condition>/<seed>; held-out ids end in @holdout (core refuses them outside final). dev = train 940000-940003 (drafter sees rows + logs), guard = train 940004-940005 (gate only), held-out = validation 930000-930004 (final only, once). Seeds 900000-929999 are never run. Must match learning/arch/brain/race.py SPLITS / CONDITIONS.",
+  "task": "P4a",
+  "conditions": [
+    "nominal",
+    "nudge_ball", "nudge_boat", "pose_far", "distractors_near", "light_change", "camera_noise", "camera_dropout",
+    "different_ball", "friction_low", "cart_offset", "obstacle_mid_reach",
+    "v2:camera_dropouts", "v2:cart_parked_badly", "v2:hand_block_path", "v2:hand_steal_relocate", "v2:light_flicker",
+    "v2:missing_object", "v2:pose_far", "v2:stall_long", "v2:stall_short"
+  ],
+  "splits": {
+    "dev": { "pool": "train", "seeds": [940000, 940001, 940002, 940003] },
+    "guard": { "pool": "train", "seeds": [940004, 940005] },
+    "heldout": { "pool": "val", "seeds": [930000, 930001, 930002, 930003, 930004] }
+  },
+  "reps": 1
+}

@@ -113,3 +113,27 @@ nominal + `--chaos` on the first `--n` seeds, the real chaos names) in stdlib Py
 Its config is a copy of the real randomization.json. Its success model is a toy: entropy that covers an axis
 of lab variation protects the conditions that stress it, far more than the lab shows costs nominal success.
 It reads only `file://` URIs and writes only to `--out` and fresh temp dirs.
+
+## Jerma (race.py)
+
+The `jerma` domain calls one CLI in the lab, `$DODO_PYTHON -m learning.arch.brain.race` (cwd = `DODO_LAB_DIR`, a
+worktree of `arch-bench` of Hegemon's own). Result from `--out`.
+
+```bash
+python -m learning.arch.brain.race bench --tree <runDir>/jerma/trees/<files digest> --split dev|guard|val --tag jm-<split>-<digest12> --out <runDir>/jerma/rows/<tag>.json [--final]
+python -m learning.arch.brain.race rows --run <pre-registered run dir> [--run ...] --split val --final --out <runDir>/jerma/rows/seed-val-prereg.json
+python -m learning.arch.brain.race dossier --run <the champion's pulled dev run dir> --out <runDir>/jerma/dossier/<tag>
+```
+
+- `--tree` is a symlink farm over the lab dir whose `learning/arch/brain` is a real copy with the candidate's files.
+  race.py syncs that brain to `~/race-trees/<sha12>` on the box (a hard-link copy of the port's `~/lab-robots-esv`),
+  builds the split's cells with Felipe's `learning.novel.plans pool` + `vs.esv_plan`, runs `learning.eval.batch`
+  detached, polls, pulls to `~/exowatt/_work/arch-bench/runs/race-<tag>` and resumes on the same tag.
+- Output `{cells: [{id: "<suite>/<condition>/<seed>", seed, condition, suite, valid, success, failure_mode}], _meta:
+  {split, n, valid, success, cost_usd, tree_sha256, wall_s, tag, run_dir}}`. The adapter maps one 0/1 run per cell
+  (held-out ids get `@holdout`), refuses foreign or missing cells and any seed 900000-929999; `cost_usd` lands once.
+- The tag is keyed by the candidate's files, so `final` reuses the champion's dev and guard rows (no new episodes).
+- The dossier is built from the champion's DEV run only (the robot's own log lines, decisions and verdict, plus the
+  referee's success bit and failure_mode); a 9[0-3]xxxx number in it fails closed.
+- Fake: `packs/dodo/fake/learning/arch/brain/` (stdlib; success = u(cell) < p(policy.py retry budget), paired).
+

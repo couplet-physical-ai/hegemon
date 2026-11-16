@@ -22,12 +22,15 @@ test/      core tests (vitest)
    the domain rules and an exam-leak lint, with at most 2 repair rounds.
 3. **Screen** (optional): a cheap check drops clear losers before full evaluation.
 4. **Select**: each candidate runs on dev. A paired bootstrap, stratified by scenario, must
-   put the gain's one-sided 90% lower bound above 0. No category may drop past its tolerance.
+   put the gain's one-sided 90% lower bound above 0 (scenarios with one run per arm, e.g. seed x
+   condition cells, are resampled as paired cells). No category may drop past its tolerance.
 5. **Guard**: the best passer must hold the guard scenarios against the gen-0 incumbent.
    Then it is promoted and re-scored once on dev before it becomes the bar.
 6. **Stop**: on a `STOP` file, `--max-usd`, a plateau or the `--bar`.
 7. **Final**: held-out is touched once, under an `ADOPTION-RULE.md` written into the run dir
-   first. `final` decides whether to adopt the champion. It never picks one.
+   first. `final` decides whether to adopt the champion. It never picks one. Its dev-gain check is
+   the selection test itself (one-sided lower bound > 0), plus the pack's `finalCriteria`.
+   A domain may bring its own exam, evaluator and rules (`Domain.overrides`).
 
 There are two kinds of domain. A **student** domain is the thing being improved, and the loop
 climbs it. An **instrument** domain is the exam itself (scenarios, scoring, benchmark). It is
