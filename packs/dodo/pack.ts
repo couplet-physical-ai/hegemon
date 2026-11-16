@@ -16,6 +16,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import type { Domain, DraftedCandidate, EvaluateRequest, Exam, Files, Pack, RunScore, Split } from "../../core/pack.ts";
+import { jermaDomain, type Race, type Tester } from "./jerma.ts";
 
 const PACK_DIR = dirname(fileURLToPath(import.meta.url));
 export const RANDOMIZATION = "learning/arch/config/randomization.json";
@@ -584,7 +585,9 @@ export function scriptedDraft(domain: Domain, champion: Files, count: number, ge
 
 // ---------------------------------------------------------------- the pack
 
-export function dodoPack(options: { labDir?: string; python?: string; run?: Runner; seedPolicy?: string } = {}): Pack {
+export function dodoPack(
+  options: { labDir?: string; python?: string; run?: Runner; seedPolicy?: string; seedValRuns?: string[]; race?: Race; tester?: Tester } = {},
+): Pack {
   const labDir = resolve(options.labDir ?? join(PACK_DIR, "fake"));
   const { n, seeds, ...exam } = loadExam();
   const shell: Shell = { labDir, python: options.python ?? "python3", run: options.run, seeds, seedPolicy: options.seedPolicy || undefined };
@@ -599,6 +602,8 @@ export function dodoPack(options: { labDir?: string; python?: string; run?: Runn
         applyNotes: "The next train run reads the new train.json (train --recipe)." },
       { name: "benchmark", kind: "instrument", skill: skill("benchmark"), root: labDir, artifacts: [`${CHAOS_DIR}/chaos-*.json`], additiveOnly: true,
         validate: validateChaos, proposeOnly: "Felipe's chaos suite is frozen (learning/chaos, 1f04642) and bench takes no scenario files; a proposal goes to Felipe" },
+      // Jerma (code policy, race.py on Felipe's cells): its own exam, evaluator, screen and final rule (jerma.ts).
+      jermaDomain({ labDir, packDir: PACK_DIR, python: shell.python, seedValRuns: options.seedValRuns, race: options.race, tester: options.tester }),
     ],
     exam,
     // Guard is 2 conditions x 10 episodes: one episode moves its mean by 0.05, so allow two.
@@ -633,5 +638,10 @@ export function dodoPack(options: { labDir?: string; python?: string; run?: Runn
 }
 
 export default function pack(): Pack {
-  return dodoPack({ labDir: process.env.DODO_LAB_DIR, python: process.env.DODO_PYTHON, seedPolicy: process.env.DODO_SEED_POLICY });
+  return dodoPack({
+    labDir: process.env.DODO_LAB_DIR,
+    python: process.env.DODO_PYTHON,
+    seedPolicy: process.env.DODO_SEED_POLICY,
+    seedValRuns: process.env.JERMA_SEED_VAL_RUNS?.split(",").filter(Boolean),
+  });
 }
