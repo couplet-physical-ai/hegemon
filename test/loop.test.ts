@@ -43,6 +43,35 @@ describe("the loop", () => {
     expect((await spendTotal(runDir)).byPhase.evaluate).toBeGreaterThan(0);
   });
 
+  it("a lineage that dies after drafting resumes the same candidates (no re-draft, no new dossier)", async () => {
+    const { pack, runDir, ctx, model } = await setup(true);
+    const state = await startLineage(ctx);
+    let drafts = 0;
+    const counting = async (system: string, user: string) => {
+      drafts += 1;
+      return model(system, user);
+    };
+    // die right after drafting: the first dev evaluation throws
+    const evaluate = pack.evaluate.bind(pack);
+    pack.evaluate = async () => {
+      throw new Error("round process killed");
+    };
+    await expect(runGeneration(ctx, state, { count: 2, model: counting })).rejects.toThrow(/killed/);
+    const drafted = JSON.parse(await readFile(join(runDir, "gens", "gen-1", "drafted.json"), "utf8")) as { ids: string[] };
+    expect(drafted.ids).toHaveLength(2);
+    const dossier = await readFile(join(runDir, "gens", "gen-1", "dossier.md"), "utf8");
+    const nDrafts = drafts;
+    pack.evaluate = evaluate;
+    await writeFile(join(runDir, "gens", "gen-1", "dossier.md"), dossier + "\n<!-- marker -->\n");
+    const record = await runGeneration(ctx, (await loadState(ctx))!, { count: 2, model: counting });
+    expect(drafts).toBe(nDrafts);                                         // no second draft
+    expect(record.candidates.map((c) => c.id)).toEqual(drafted.ids);       // the same candidates
+    expect(record.winner).toBe(drafted.ids[0]);
+    expect(await readFile(join(runDir, "gens", "gen-1", "dossier.md"), "utf8")).toContain("<!-- marker -->"); // untouched
+    const kinds = (await readLedger(runDir)).filter((e) => e.kind === "candidate-drafted");
+    expect(kinds).toHaveLength(2);                                         // drafted once in the ledger
+  });
+
   it("re-evaluates a promoted champion before it becomes the bar, and stops on plateau", async () => {
     const { pack, ctx, model } = await setup();
     const why = await climb(ctx, { generations: 6, count: 2, model });
