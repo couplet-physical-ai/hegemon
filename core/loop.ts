@@ -248,6 +248,8 @@ export async function runGeneration(ctx: Context, state: State, options: Generat
   const recordPath = join(gdir, "record.json");
   if (existsSync(recordPath)) return JSON.parse(await readFile(recordPath, "utf8")) as GenerationRecord;
   const champion = state.champion;
+  const resumed = await resumeDrafted(ctx, gdir);
+  if (resumed) return evaluateGeneration(ctx, state, options, n, gdir, recordPath, champion, resumed);
   const dossier = await buildDossier(ctx, state, n);
   await mkdir(gdir, { recursive: true });
   await writeFile(join(gdir, "dossier.md"), dossier);
@@ -281,6 +283,9 @@ export async function runGeneration(ctx: Context, state: State, options: Generat
     await writeCandidate(dir, files, { id: c.id, label: c.label, rationale: c.rationale, changed: Object.keys(c.files) });
     candidates.push({ id: c.id, label: c.label, dir, files, rationale: c.rationale });
   }
+  // drafted.json marks the candidate set complete: a lineage that dies after this point resumes the same candidates
+  // (their rounds, arms and caches) instead of drafting a new set.
+  await writeJson(join(gdir, "drafted.json"), { gen: n, ids: candidates.map((c) => c.id), at: new Date().toISOString() });
   ctx.log(`gen ${n} drafted: ${candidates.map((c) => `${c.id} "${c.label}"`).join("; ")}`);
   await tryAppendLedgerEvents(
     ctx.runDir,
@@ -293,6 +298,38 @@ export async function runGeneration(ctx: Context, state: State, options: Generat
       generation: n,
     })),
   );
+  return evaluateGeneration(ctx, state, options, n, gdir, recordPath, champion, candidates);
+}
+
+type Drafted = CandidateRef & { rationale: string };
+
+/** The candidates of a generation whose drafting finished (gens/gen-N/drafted.json), read back from their dirs. */
+export async function resumeDrafted(ctx: Context, gdir: string): Promise<Drafted[] | null> {
+  const marker = join(gdir, "drafted.json");
+  if (!existsSync(marker)) return null;
+  const { ids } = JSON.parse(await readFile(marker, "utf8")) as { ids: string[] };
+  const out: Drafted[] = [];
+  for (const id of ids) {
+    const dir = join(gdir, "cands", id);
+    const meta = JSON.parse(await readFile(join(dir, "candidate.json"), "utf8")) as { id: string; label: string; rationale?: string };
+    const files = await loadDomainFiles({ ...ctx.domain, root: dir });
+    if (Object.keys(files).length === 0) throw new Error(`resume: candidate ${id} has no artifact files in ${dir}`);
+    out.push({ id: meta.id ?? id, label: meta.label, dir, files, rationale: meta.rationale ?? "" });
+  }
+  ctx.log(`gen ${gdir.split("gen-").pop()} resumed: ${out.map((c) => `${c.id} "${c.label}"`).join("; ")} (drafted before; not re-drafted)`);
+  return out;
+}
+
+async function evaluateGeneration(
+  ctx: Context,
+  state: State,
+  options: GenerationOptions,
+  n: number,
+  gdir: string,
+  recordPath: string,
+  champion: State["champion"],
+  candidates: Drafted[],
+): Promise<GenerationRecord> {
   let keep = candidates.map((c) => c.id);
   if (options.screen) {
     try {
