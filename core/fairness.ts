@@ -100,16 +100,31 @@ export async function examDigest(pack: Pack): Promise<string> {
   for (const domain of pack.domains.filter((d) => d.kind === "instrument").sort((a, b) => a.name.localeCompare(b.name))) {
     hash.update(`\0domain:${domain.name}\0${filesDigest(await loadDomainFiles(domain))}`);
   }
-  for (const path of [...(pack.frozen ?? [])].sort()) {
+  const roots = Object.entries(pack.frozenRoots ?? {});
+  // Legacy (no roots): absolute paths, sorted as strings. With roots: root-relative names, sorted by name, so neither
+  // the names nor their order depend on where the checkout lives.
+  const named = [...(pack.frozen ?? [])].map((path) => ({ path, name: roots.length > 0 ? frozenName(path, roots) : path }));
+  named.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  for (const { path, name } of named) {
     let bytes = "(missing)";
     try {
       bytes = await readFile(path, "utf8");
     } catch {
       // A missing frozen file is part of the identity too.
     }
-    hash.update(`\0frozen:${path}\0${bytes}`);
+    hash.update(`\0frozen:${name}\0${bytes}`);
   }
   return hash.digest("hex").slice(0, 16);
+}
+
+/** `<label>:<root-relative path>` for a frozen path under one of `roots` (first match, longest root first); else the path. */
+function frozenName(path: string, roots: [string, string][]): string {
+  const abs = resolve(path);
+  for (const [label, root] of [...roots].sort((a, b) => resolve(b[1]).length - resolve(a[1]).length)) {
+    const r = resolve(root);
+    if (abs === r || abs.startsWith(r + sep)) return `${label}:${abs.slice(r.length + 1).split(sep).join("/")}`;
+  }
+  return path;
 }
 
 /** Exam scenario ids the candidate names that the champion did not. */
