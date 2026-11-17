@@ -122,8 +122,11 @@ export async function evaluateArm(
 }
 
 const valid = (runs: RunScore[]) => runs.filter((r) => r.valid);
-const complete = (ctx: Context, runs: RunScore[], split: Split) =>
-  valid(runs).length >= 0.9 * ctx.pack.exam[split].length * ctx.pack.exam.reps;
+/** The number of runs a complete arm of `split` has: the exam's `expected` count when the pack declares one (uneven
+ * reps per scenario), else split length x reps. */
+export const expectedRuns = (exam: Context["pack"]["exam"], split: Split): number =>
+  exam.expected?.[split] ?? exam[split].length * exam.reps;
+const complete = (ctx: Context, runs: RunScore[], split: Split) => valid(runs).length >= 0.9 * expectedRuns(ctx.pack.exam, split);
 
 export async function startLineage(ctx: Context): Promise<State> {
   const existing = await loadState(ctx);
@@ -157,7 +160,7 @@ export async function startLineage(ctx: Context): Promise<State> {
   };
   await saveState(ctx, state);
   ctx.log(
-    `gen 0 seed: dev objective ${objective(state.championRuns, ctx.rule.cap).toFixed(3)}, dev score ${scoreMean(state.championRuns).toFixed(4)}, guard ${state.incumbentGuard.toFixed(4)}`,
+    `gen 0 seed: dev objective ${objective(state.championRuns, ctx.rule.cap, ctx.rule.weighting).toFixed(3)}, dev score ${scoreMean(state.championRuns).toFixed(4)}, guard ${state.incumbentGuard.toFixed(4)}`,
   );
   await tryAppendLedgerEvents(ctx.runDir, [
     {
@@ -189,7 +192,7 @@ export async function buildDossier(ctx: Context, state: State, generation: numbe
   const parts = [
     `## Champion ${state.champion.id} "${state.champion.label}" (since gen ${state.champion.sinceGen})`,
     "",
-    `Dev objective ${objective(champ, ctx.rule.cap).toFixed(3)}, dev score ${scoreMean(champ).toFixed(4)}. Per scenario (means over runs):`,
+    `Dev objective ${objective(champ, ctx.rule.cap, ctx.rule.weighting).toFixed(3)}, dev score ${scoreMean(champ).toFixed(4)}. Per scenario (means over runs):`,
     "",
     table(champ),
     "",
@@ -234,7 +237,7 @@ async function reevaluate(ctx: Context, state: State): Promise<void> {
   state.championRuns = valid(runs);
   state.needsReeval = false;
   await saveState(ctx, state);
-  ctx.log(`gen ${n} champion re-evaluation: dev objective ${objective(state.championRuns, ctx.rule.cap).toFixed(3)}`);
+  ctx.log(`gen ${n} champion re-evaluation: dev objective ${objective(state.championRuns, ctx.rule.cap, ctx.rule.weighting).toFixed(3)}`);
 }
 
 export async function runGeneration(ctx: Context, state: State, options: GenerationOptions): Promise<GenerationRecord> {
@@ -485,7 +488,7 @@ export async function finalPass(ctx: Context, adoptGuardTol?: number): Promise<F
   const seedHeld = valid(await evaluateArm(ctx, state.seed, "heldout", "final-seed-heldout", "final"));
   const arm = (runs: RunScore[]) => ({
     score: scoreMean(runs),
-    objective: objective(runs, ctx.rule.cap),
+    objective: objective(runs, ctx.rule.cap, ctx.rule.weighting),
     categories: categoryMeans(runs),
     runs: runs.map((r) => r.runId),
   });

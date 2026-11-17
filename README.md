@@ -23,6 +23,10 @@ test/      core tests (vitest)
 3. **Screen** (optional): a cheap check drops clear losers before full evaluation.
 4. **Select**: each candidate runs on dev. A paired bootstrap, stratified by scenario, must
    put the gain's one-sided 90% lower bound above 0. No category may drop past its tolerance.
+   Without categories the objective is the run mean (`weighting: "cell"`, the default) or, with
+   `promotion.weighting: "scenario"`, the mean of per-scenario means, so a pack that runs more reps
+   on some scenarios than others still weighs every scenario the same. A pack with uneven reps sets
+   `exam.expected` (exact run count per split) for the 90%-valid completeness check.
 5. **Guard**: the best passer must hold the guard scenarios against the gen-0 incumbent.
    Then it is promoted and re-scored once on dev before it becomes the bar.
 6. **Stop**: on a `STOP` file, `--max-usd`, a plateau or the `--bar`.

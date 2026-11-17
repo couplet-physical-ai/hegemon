@@ -82,6 +82,19 @@ describe("the frozen exam", () => {
     expect(await examDigest(a)).toBe(legacyA);
   });
 
+  it("expected run counts and the objective weighting enter the digest only when set (legacy digests unchanged)", async () => {
+    const pack = await toyPack();
+    const d0 = await examDigest(pack);
+    pack.exam.expected = { dev: 5 };
+    const d1 = await examDigest(pack);
+    expect(d1).not.toBe(d0);
+    pack.promotion = { ...pack.promotion, weighting: "scenario" };
+    expect(await examDigest(pack)).not.toBe(d1);
+    delete pack.exam.expected;
+    delete pack.promotion.weighting;
+    expect(await examDigest(pack)).toBe(d0);
+  });
+
   it("loads exact and pattern artifacts", async () => {
     const pack = await toyPack();
     await writeFile(join(pack.root, "bench/prop-a.toml"), "a\n");

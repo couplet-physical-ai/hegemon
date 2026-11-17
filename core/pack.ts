@@ -19,6 +19,12 @@ export interface Exam {
   heldout: string[];
   /** Runs per scenario per arm. */
   reps: number;
+  /**
+   * Optional exact number of runs a complete arm of a split has, for a pack whose evaluator runs an uneven number of
+   * reps per scenario (e.g. 1 rep on saturated regression scenarios, more on the discriminating ones). The
+   * completeness check (>= 90 % valid) uses it instead of `split length x reps`. Absent = `length x reps` (legacy).
+   */
+  expected?: Partial<Record<Split, number>>;
 }
 
 export interface Domain {
@@ -101,6 +107,13 @@ export interface PromotionRule {
    * cell). Use when a rep is a shared cell (same seed / world for both arms), not an independent repeat.
    */
   paired?: boolean;
+  /**
+   * How the objective weighs runs when there are no per-category scores. "cell" (default): the mean over runs, so a
+   * scenario weighs by its number of runs. "scenario": the mean of per-scenario means, so every scenario weighs
+   * the same whatever its reps (equal to "cell" when every scenario has the same number of runs). Applies to the
+   * reported objective and inside `compare`'s bootstrap, in selection and in final alike.
+   */
+  weighting?: "cell" | "scenario";
 }
 
 /** Where a pack gate is asked: the dev selection gate, or the final's dev / held-out comparison. */
