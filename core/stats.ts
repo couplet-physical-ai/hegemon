@@ -9,7 +9,9 @@
  *
  * Objective: with per-category scores, the mean over categories of
  * min(category mean, cap) (raising a weak category counts, pushing a strong
- * one past the cap does not); without categories, the run-score mean.
+ * one past the cap does not); without categories, the run-score mean
+ * (rule.weighting "cell", the default) or the mean of per-scenario means
+ * (rule.weighting "scenario": every scenario weighs the same whatever its reps).
  */
 
 import { createHash } from "node:crypto";
@@ -55,9 +57,11 @@ export function scoreMean(runs: RunScore[]): number {
   return sum / by.size;
 }
 
-export function objective(runs: RunScore[], cap = Number.POSITIVE_INFINITY): number {
+export type Weighting = NonNullable<PromotionRule["weighting"]>;
+
+export function objective(runs: RunScore[], cap = Number.POSITIVE_INFINITY, weighting: Weighting = "cell"): number {
   const cats = categoryNames(runs);
-  if (cats.length === 0) return runs.reduce((sum, r) => sum + r.score, 0) / runs.length;
+  if (cats.length === 0) return weighting === "scenario" ? scoreMean(runs) : runs.reduce((sum, r) => sum + r.score, 0) / runs.length;
   const means = categoryMeans(runs);
   return cats.reduce((sum, c) => sum + Math.min(means[c], cap), 0) / cats.length;
 }
@@ -85,6 +89,7 @@ export function compare(cand: RunScore[], champ: RunScore[], rule: PromotionRule
   const scenarios = [...cs.keys()].filter((s) => hs.has(s)).sort();
   if (scenarios.length === 0) throw new Error("compare: the two arms share no scored scenario");
   const cap = rule.cap ?? Number.POSITIVE_INFINITY;
+  const w: Weighting = rule.weighting ?? "cell";
   const random = seededRandom(`${rule.seed}:${scenarios.join(",")}`);
   const draw = (rows: RunScore[]) => rows.map(() => rows[Math.floor(random() * rows.length)]);
   const diffs: number[] = [];
@@ -108,7 +113,7 @@ export function compare(cand: RunScore[], champ: RunScore[], rule: PromotionRule
       a = scenarios.flatMap((s) => draw(cs.get(s) ?? []));
       b = scenarios.flatMap((s) => draw(hs.get(s) ?? []));
     }
-    diffs.push(objective(a, cap) - objective(b, cap));
+    diffs.push(objective(a, cap, w) - objective(b, cap, w));
   }
   diffs.sort((x, y) => x - y);
   const a = scenarios.flatMap((s) => cs.get(s) ?? []);
@@ -119,9 +124,9 @@ export function compare(cand: RunScore[], champ: RunScore[], rule: PromotionRule
   for (const c of Object.keys(ma)) categories[c] = { cand: r3(ma[c]), champ: r3(mb[c]), delta: r3(ma[c] - mb[c]) };
   return {
     objective: {
-      cand: r3(objective(a, cap)),
-      champ: r3(objective(b, cap)),
-      delta: r3(objective(a, cap) - objective(b, cap)),
+      cand: r3(objective(a, cap, w)),
+      champ: r3(objective(b, cap, w)),
+      delta: r3(objective(a, cap, w) - objective(b, cap, w)),
       ci90: [r3(quantile(diffs, 0.05)), r3(quantile(diffs, 0.95))],
       lower: r3(quantile(diffs, 1 - rule.confidence)),
     },

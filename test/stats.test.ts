@@ -87,3 +87,47 @@ describe("paired cells (rule.paired)", () => {
     expect(c.n).toEqual([15, 15]);
   });
 });
+
+describe("objective weighting (rule.weighting)", () => {
+  // Uneven reps: a saturated scenario run once, two discriminating scenarios run 6 times.
+  const reps = (s: string, scores: number[]) => scores.map((score, rep) => run(s, rep, score));
+  const champ = [...reps("sat", [1]), ...reps("d1", [1, 0, 1, 0, 1, 0]), ...reps("d2", [0, 0, 1, 0, 0, 1])];
+  const cand = [...reps("sat", [1]), ...reps("d1", [1, 1, 1, 0, 1, 1]), ...reps("d2", [1, 0, 1, 1, 0, 1])];
+  const base = { ...DEFAULT_PROMOTION, resamples: 2000, paired: true };
+
+  it("scenario weighting is the mean of per-scenario means; cell weighting the mean over runs", () => {
+    expect(objective(champ)).toBeCloseTo(6 / 13, 9);
+    expect(objective(champ, Number.POSITIVE_INFINITY, "cell")).toBeCloseTo(6 / 13, 9);
+    expect(objective(champ, Number.POSITIVE_INFINITY, "scenario")).toBeCloseTo((1 + 0.5 + 2 / 6) / 3, 9);
+    expect(objective(champ, Number.POSITIVE_INFINITY, "scenario")).toBeCloseTo(scoreMean(champ), 12);
+    // uniform reps: both weightings agree
+    const uniform = [...reps("a", [1, 0, 1]), ...reps("b", [0, 0, 1])];
+    expect(objective(uniform, Number.POSITIVE_INFINITY, "scenario")).toBeCloseTo(objective(uniform), 12);
+    // categories decide the objective whatever the weighting
+    const cats = [run("a", 1, 1, { x: 2 }), run("a", 2, 1, { x: 4 }), run("b", 1, 0, { x: 9 })];
+    expect(objective(cats, 10, "scenario")).toBe(objective(cats, 10));
+  });
+
+  it("compare reports and bootstraps the weighted objective", () => {
+    const c = compare(cand, champ, { ...base, weighting: "scenario" });
+    expect(c.objective.cand).toBeCloseTo(Math.round(((1 + 5 / 6 + 4 / 6) / 3) * 1000) / 1000, 9);
+    expect(c.objective.champ).toBeCloseTo(Math.round(((1 + 0.5 + 2 / 6) / 3) * 1000) / 1000, 9);
+    const cell = compare(cand, champ, base);
+    expect(cell.objective.delta).toBeCloseTo(Math.round((10 / 13 - 6 / 13) * 1000) / 1000, 9);
+    expect(c.objective.delta).not.toBe(cell.objective.delta);
+    // the bootstrap draws the weighted statistic: its interval brackets the weighted delta, not the cell delta
+    expect(c.objective.ci90[0]).toBeLessThanOrEqual(c.objective.delta);
+    expect(c.objective.ci90[1]).toBeGreaterThanOrEqual(c.objective.delta);
+    expect(compare(cand, champ, { ...base, weighting: "scenario" })).toEqual(c);
+  });
+
+  it("absent weighting gives exactly the numbers it gave before the option existed", () => {
+    // pinned from the core at 793108a (no weighting option): same rule, same runs, same seed
+    const before = compare(cand, champ, base);
+    expect(compare(cand, champ, { ...base, weighting: "cell" })).toEqual(before);
+    expect(before.objective).toEqual(PINNED_CELL);
+  });
+});
+
+// compare(cand, champ, { ...DEFAULT_PROMOTION, resamples: 2000, paired: true }) at 793108a, before rule.weighting
+const PINNED_CELL = { cand: 0.769, champ: 0.462, delta: 0.308, ci90: [0.077, 0.538], lower: 0.154 };

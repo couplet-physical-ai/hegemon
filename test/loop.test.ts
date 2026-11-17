@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { scriptedModel } from "../core/drafter.ts";
-import { climb, evaluateArm, finalPass, loadState, makeContext, propose, runGeneration, startLineage } from "../core/loop.ts";
+import { climb, evaluateArm, expectedRuns, finalPass, loadState, makeContext, propose, runGeneration, startLineage } from "../core/loop.ts";
 import { readLedger } from "../core/ledger.ts";
 import { spendTotal } from "../core/spend.ts";
 import { toyPack } from "./toy-pack.ts";
@@ -150,5 +150,52 @@ describe("the loop", () => {
     expect(p.id).toMatch(/^prop-bench-/);
     const leak = scriptedModel([{ label: "leak", rationale: "r", files: { "prop-x.toml": "copy of sealed-zz\n" } }]);
     await expect(propose(ictx, { count: 1, model: leak })).rejects.toThrow(/sealed-zz/);
+  });
+});
+
+describe("uneven reps: exam.expected and rule.weighting", () => {
+  /** dev-a runs once (a saturated regression scenario), dev-b runs `reps` times. */
+  async function uneven(opts: { expected?: boolean; weighting?: "cell" | "scenario" } = {}) {
+    const lines: string[] = [];
+    const pack = await toyPack();
+    const runDir = await mkdtemp(join(tmpdir(), "hegemon-run-"));
+    const evaluate = pack.evaluate.bind(pack);
+    pack.evaluate = async (req) => {
+      const runs = await evaluate(req);
+      // dev-a is saturated (always 1.0) and run once
+      return req.split === "dev" ? runs.filter((r) => r.scenarioId !== "dev-a" || r.rep === 1).map((r) => (r.scenarioId === "dev-a" ? { ...r, score: 1 } : r)) : runs;
+    };
+    if (opts.expected) pack.exam.expected = { dev: 1 + pack.exam.reps };
+    if (opts.weighting) pack.promotion = { ...pack.promotion, weighting: opts.weighting };
+    const ctx = makeContext(pack, "knob", runDir, (l) => lines.push(l));
+    return { pack, ctx, lines };
+  }
+
+  it("absent expected: the completeness count is split length x reps (as before)", async () => {
+    const { pack, ctx } = await uneven();
+    expect(expectedRuns(pack.exam, "dev")).toBe(2 * 3);
+    expect(expectedRuns(pack.exam, "guard")).toBe(1 * 3);
+    // 4 valid of 6 expected (< 90 %): gen 0 is incomplete, exactly the legacy behaviour
+    await expect(startLineage(ctx)).rejects.toThrow(/gen 0 incomplete/);
+  });
+
+  it("expected: the pack's exact count decides completeness, per split", async () => {
+    const { pack, ctx } = await uneven({ expected: true });
+    expect(expectedRuns(pack.exam, "dev")).toBe(4);
+    expect(expectedRuns(pack.exam, "guard")).toBe(3);
+    const state = await startLineage(ctx);
+    expect(state.championRuns.length).toBe(4);
+  });
+
+  it("weighting scenario: the logged and final objectives are the scenario-equal mean; cell is the run mean", async () => {
+    const { scoreMean } = await import("../core/stats.ts");
+    for (const weighting of ["scenario", "cell"] as const) {
+      const { ctx, lines } = await uneven({ expected: true, weighting });
+      const state = await startLineage(ctx);
+      const runs = state.championRuns;
+      const want = weighting === "scenario" ? scoreMean(runs) : runs.reduce((s, r) => s + r.score, 0) / runs.length;
+      expect(lines.join("\n")).toContain(`dev objective ${want.toFixed(3)}`);
+      expect(Math.abs(scoreMean(runs) - runs.reduce((s, r) => s + r.score, 0) / runs.length)).toBeGreaterThan(0.05);
+    }
   });
 });
