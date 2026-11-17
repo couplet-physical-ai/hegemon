@@ -56,6 +56,32 @@ describe("the frozen exam", () => {
     expect(await examDigest(pack)).not.toBe(d1);
   });
 
+  it("frozenRoots: the same files digest the same in any checkout directory; legacy digests keep absolute paths", async () => {
+    const a = await toyPack();
+    const b = await toyPack();
+    expect(a.root).not.toBe(b.root);
+    for (const p of [a, b]) {
+      await writeFile(join(p.root, "judge.py"), "def judge(): return 1\n");
+      await writeFile(join(p.root, "physics.py"), "g = 9.81\n");
+      p.frozen = [join(p.root, "physics.py"), join(p.root, "judge.py"), "/nonexistent/outside.py"];
+    }
+    // legacy: the absolute path is part of the digest (frozen lineages keep exactly this)
+    const legacyA = await examDigest(a);
+    expect(await examDigest(b)).not.toBe(legacyA);
+    // with roots: identical across directories
+    a.frozenRoots = { repo: a.root };
+    b.frozenRoots = { repo: b.root };
+    const ra = await examDigest(a);
+    expect(await examDigest(b)).toBe(ra);
+    expect(ra).not.toBe(legacyA);
+    // content still counts
+    await writeFile(join(b.root, "judge.py"), "def judge(): return 0\n");
+    expect(await examDigest(b)).not.toBe(ra);
+    // removing the roots restores the legacy digest exactly
+    delete a.frozenRoots;
+    expect(await examDigest(a)).toBe(legacyA);
+  });
+
   it("loads exact and pattern artifacts", async () => {
     const pack = await toyPack();
     await writeFile(join(pack.root, "bench/prop-a.toml"), "a\n");

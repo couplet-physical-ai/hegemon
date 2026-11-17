@@ -141,6 +141,13 @@ export interface Pack {
   objective?: string;
   /** Absolute paths whose bytes are part of the exam (judge code, physics, ...). */
   frozen?: string[];
+  /**
+   * Optional roots for `frozen` paths: a frozen path under one of these roots is digested by `<label>:<path relative
+   * to the root>` instead of its absolute path, so the same commit gives the same exam digest in any checkout
+   * directory. Absent = the legacy digest (absolute paths), which keeps every exam frozen before this field existed
+   * byte-identical.
+   */
+  frozenRoots?: Record<string, string>;
   evaluate(request: EvaluateRequest): Promise<RunScore[]>;
   /** Extra evidence for the drafter (dev runs only). */
   dossier?(context: DossierContext): Promise<string>;
