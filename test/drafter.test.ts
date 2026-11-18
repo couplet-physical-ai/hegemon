@@ -3,6 +3,7 @@ import {
   assertDrafterModel,
   converseResendingFiltered,
   draftCandidates,
+  foldConverseStream,
   FILTER_RESENDS,
   reasoningRequestFields,
   scriptedModel,
@@ -33,6 +34,33 @@ describe("Bedrock request shape", () => {
   it("never drafts with Fable", () => {
     expect(() => assertDrafterModel("us.anthropic.claude-fable-5-2")).toThrow(/never Fable/);
     expect(() => assertDrafterModel("global.anthropic.claude-opus-5-5")).not.toThrow();
+  });
+});
+
+describe("streamed drafts", () => {
+  async function* events(evs: unknown[]) {
+    for (const e of evs) yield e as never;
+  }
+
+  it("folds a ConverseStream into text, stopReason and usage (reasoning deltas are not text)", async () => {
+    const out = await foldConverseStream(events([
+      { messageStart: { role: "assistant" } },
+      { contentBlockDelta: { contentBlockIndex: 0, delta: { reasoningContent: { text: "thinking..." } } } },
+      { contentBlockDelta: { contentBlockIndex: 1, delta: { text: '{"candidates":' } } },
+      { contentBlockDelta: { contentBlockIndex: 1, delta: { text: "[]}" } } },
+      { messageStop: { stopReason: "end_turn" } },
+      { metadata: { usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 } } },
+    ]));
+    expect(out.stopReason).toBe("end_turn");
+    expect(out.usage).toEqual({ inputTokens: 10, outputTokens: 20, totalTokens: 30 });
+    expect(out.output.message.content.map((c) => c.text).join("")).toBe('{"candidates":[]}');
+  });
+
+  it("keeps the content-filter stop reason for the re-send loop, and throws on a stream error", async () => {
+    const f = await foldConverseStream(events([{ messageStop: { stopReason: "content_filtered" } }, { metadata: { usage: { outputTokens: 3 } } }]));
+    expect(f.stopReason).toBe("content_filtered");
+    await expect(foldConverseStream(events([{ modelStreamErrorException: { message: "boom" } }]))).rejects.toThrow(/modelStreamErrorException: boom/);
+    await expect(foldConverseStream(undefined)).rejects.toThrow(/no stream/);
   });
 });
 

@@ -12,7 +12,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { BedrockRuntimeClient, ConverseCommand } from "@aws-sdk/client-bedrock-runtime";
+import { BedrockRuntimeClient, ConverseStreamCommand, type ConverseStreamOutput } from "@aws-sdk/client-bedrock-runtime";
 import { filesDigest } from "./fairness.ts";
 import type { DraftedCandidate, Files } from "./pack.ts";
 import { recordConverseUsage, type TokenLedger } from "./spend.ts";
@@ -65,6 +65,38 @@ export async function converseResendingFiltered<T extends { stopReason?: string;
   }
 }
 
+/** A ConverseStream response folded into the Converse shape the drafter reads (text, stopReason, usage). Drafts
+ * are streamed: a long non-streaming Converse (D51-size drafts, ~15 min of output) is dropped by the transport with
+ * "http2 request did not get a response"; a stream keeps bytes flowing. Reasoning blocks are not part of the text. */
+export interface FoldedResponse {
+  stopReason?: string;
+  usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number; cacheReadInputTokens?: number; cacheWriteInputTokens?: number };
+  output: { message: { content: { text: string }[] } };
+}
+
+export async function foldConverseStream(events: AsyncIterable<ConverseStreamOutput> | undefined): Promise<FoldedResponse> {
+  if (!events) throw new Error("Bedrock ConverseStream returned no stream");
+  const texts = new Map<number, string>();
+  let stopReason: string | undefined;
+  let usage: FoldedResponse["usage"];
+  for await (const ev of events) {
+    const e = ev as Record<string, unknown> & ConverseStreamOutput;
+    const delta = e.contentBlockDelta;
+    if (delta?.delta && "text" in delta.delta && typeof delta.delta.text === "string") {
+      const i = delta.contentBlockIndex ?? 0;
+      texts.set(i, (texts.get(i) ?? "") + delta.delta.text);
+    }
+    if (e.messageStop) stopReason = e.messageStop.stopReason;
+    if (e.metadata?.usage) usage = e.metadata.usage as FoldedResponse["usage"];
+    for (const k of ["internalServerException", "modelStreamErrorException", "validationException", "throttlingException", "serviceUnavailableException"]) {
+      const err = (e as Record<string, unknown>)[k] as { message?: string } | undefined;
+      if (err) throw new Error(`Bedrock ConverseStream ${k}: ${err.message ?? ""}`);
+    }
+  }
+  const content = [...texts.entries()].sort((a, b) => a[0] - b[0]).map(([, text]) => ({ text }));
+  return { stopReason, usage, output: { message: { content } } };
+}
+
 export function bedrockModel(options: {
   modelId?: string;
   region?: string;
@@ -78,14 +110,15 @@ export function bedrockModel(options: {
   const client = new BedrockRuntimeClient({ region: options.region ?? process.env.AWS_REGION ?? "us-east-1" });
   return async (system, user) => {
     const response = await converseResendingFiltered(async () => {
-      const sent = await client.send(
-        new ConverseCommand({
+      const streamed = await client.send(
+        new ConverseStreamCommand({
           modelId,
           system: [{ text: system }],
           messages: [{ role: "user", content: [{ text: user }] }],
           ...reasoningRequestFields(modelId, effort, options.maxTokens ?? DEFAULT_MAX_TOKENS),
         }),
       );
+      const sent = await foldConverseStream(streamed.stream);
       recordConverseUsage(options.ledger, "mutation", modelId, sent.usage);
       return sent;
     }, modelId);
