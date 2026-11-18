@@ -1,6 +1,17 @@
 import { describe, expect, it } from "vitest";
 import type { RunScore } from "../core/pack.ts";
-import { compare, DEFAULT_PROMOTION, guardGate, objective, scoreMean, seededRandom, selectionGate } from "../core/stats.ts";
+import {
+  compare,
+  DEFAULT_PROMOTION,
+  guardGate,
+  objective,
+  partObjectives,
+  partsGate,
+  ruleObjective,
+  scoreMean,
+  seededRandom,
+  selectionGate,
+} from "../core/stats.ts";
 
 const run = (scenarioId: string, rep: number, score: number, categories?: Record<string, number>): RunScore => ({
   scenarioId,
@@ -131,3 +142,66 @@ describe("objective weighting (rule.weighting)", () => {
 
 // compare(cand, champ, { ...DEFAULT_PROMOTION, resamples: 2000, paired: true }) at 793108a, before rule.weighting
 const PINNED_CELL = { cand: 0.769, champ: 0.462, delta: 0.308, ci90: [0.077, 0.538], lower: 0.154 };
+
+describe("objective parts (rule.parts)", () => {
+  const prun = (scenarioId: string, rep: number, score: number, part: string): RunScore => ({ ...run(scenarioId, rep, score), part });
+  const parts = { known: { weight: 0.5, tol: 0.05, heldoutTol: 0.08, bar: true }, first_time: { weight: 0.5, tol: 0.1, opaque: true } };
+  const prule = { ...DEFAULT_PROMOTION, resamples: 2000, paired: true, weighting: "scenario" as const, parts };
+  // known: 4 scenarios x 6 reps; first-time: 3 scenarios x 4 reps, with fewer reps (the two parts weigh 1/2 each anyway)
+  const arm = (k: number, f: number, salt = 0) => [
+    ...["k1", "k2", "k3", "k4"].flatMap((s, i) => [0, 1, 2, 3, 4, 5].map((r) => prun(s, r, (r + i + salt) % 6 < k * 6 ? 1 : 0, "known"))),
+    ...["T301/nominal/reg", "T301/v:x/hard", "T302/nominal/reg"].flatMap((s, i) => [0, 1, 2, 3].map((r) => prun(s, r, (r + i) % 4 < f * 4 ? 1 : 0, "first_time"))),
+  ];
+
+  it("the objective is the weighted sum of each part's scenario mean", () => {
+    const runs = arm(0.5, 0.25);
+    expect(objective(runs, Infinity, "scenario", parts)).toBeCloseTo(0.5 * 0.5 + 0.5 * 0.25, 6);
+    expect(partObjectives(runs, prule)).toEqual({ known: 0.5, first_time: 0.25 });
+    expect(ruleObjective(runs, prule)).toBeCloseTo(0.375, 6);
+    // an empty part is NaN, never silently dropped
+    expect(Number.isNaN(objective(runs.filter((r) => r.part === "known"), Infinity, "scenario", parts))).toBe(true);
+  });
+
+  it("compare bootstraps O and each part from the same resamples; a part drop beyond tol fails selection", () => {
+    const champ = arm(0.5, 0.5);
+    const better = arm(5 / 6, 0.5);
+    const cmp = compare(better, champ, prule);
+    expect(cmp.parts?.known.delta).toBeCloseTo(1 / 3, 3);
+    expect(cmp.parts?.first_time.delta).toBe(0);
+    expect(cmp.objective.delta).toBeCloseTo(1 / 6, 3);
+    expect(cmp.objective.lower).toBeGreaterThan(0);
+    expect(partsGate(cmp, prule).passed).toBe(true);
+    expect(selectionGate(cmp, prule).passed).toBe(true);
+    // the known gain is large, but first-time collapses: O still rises, non-inferiority on F fails
+    const lopsided = arm(1, 0.25);
+    const c2 = compare(lopsided, champ, prule);
+    expect(c2.objective.delta).toBeGreaterThan(0);
+    const g = selectionGate(c2, prule);
+    expect(g.passed).toBe(false);
+    expect(g.reasons.join()).toMatch(/part first_time lower bound .* <= -0.1/);
+    // held-out uses heldoutTol; a part without one is not checked there
+    expect(partsGate(c2, prule, "heldout").reasons.join()).not.toMatch(/known/);
+    expect(partsGate(c2, prule, "heldout").passed).toBe(true);
+  });
+
+  it("refuses a run without a known part", () => {
+    const champ = arm(0.5, 0.5);
+    const bad = [...arm(0.5, 0.5).slice(1), { ...champ[0], part: "mystery" }];
+    expect(() => compare(bad, champ, prule)).toThrow(/part "mystery"/);
+  });
+
+  it("absent parts give exactly the numbers they gave before (no parts key, the same resamples)", () => {
+    const champ = arm(0.5, 0.5).map(({ part: _p, ...r }) => r);
+    const cand = arm(5 / 6, 0.5).map(({ part: _p, ...r }) => r);
+    const legacy = { ...DEFAULT_PROMOTION, resamples: 2000, paired: true, weighting: "scenario" as const };
+    const a = compare(cand, champ, legacy);
+    const b = compare(cand, champ, { ...legacy, parts: undefined });
+    expect(a).toEqual(b);
+    expect("parts" in a).toBe(false);
+    // the parts objective of a single all-weight part is the legacy objective, and its bootstrap is the same draw
+    const one = { ...legacy, parts: { all: { weight: 1 } } };
+    const c = compare(cand.map((r) => ({ ...r, part: "all" })), champ.map((r) => ({ ...r, part: "all" })), one);
+    expect(c.objective).toEqual(a.objective);
+    expect(c.parts?.all.lower).toBe(a.objective.lower);
+  });
+});

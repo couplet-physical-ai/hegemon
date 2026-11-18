@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { scriptedModel } from "../core/drafter.ts";
-import { climb, evaluateArm, expectedRuns, finalPass, loadState, makeContext, propose, runGeneration, startLineage } from "../core/loop.ts";
+import { buildDossier, climb, evaluateArm, expectedRuns, finalPass, loadState, makeContext, propose, runGeneration, startLineage } from "../core/loop.ts";
 import { readLedger } from "../core/ledger.ts";
 import { spendTotal } from "../core/spend.ts";
 import { toyPack } from "./toy-pack.ts";
@@ -197,5 +197,69 @@ describe("uneven reps: exam.expected and rule.weighting", () => {
       expect(lines.join("\n")).toContain(`dev objective ${want.toFixed(3)}`);
       expect(Math.abs(scoreMean(runs) - runs.reduce((s, r) => s + r.score, 0) / runs.length)).toBeGreaterThan(0.05);
     }
+  });
+});
+
+describe("objective parts (rule.parts): known + first-time", () => {
+  async function twoPart() {
+    const lines: string[] = [];
+    const pack = await toyPack();
+    pack.exam = { dev: ["dev-a", "dev-b", "T301/nominal/reg", "T302/nominal/reg"], guard: ["guard-a"], heldout: ["sealed-zz", "ftok-77"], reps: 3 };
+    const ft = (s: string) => s.startsWith("T3") || s.startsWith("ftok-");
+    const evaluate = pack.evaluate.bind(pack);
+    pack.evaluate = async (req) => (await evaluate(req)).map((r) => ({ ...r, part: ft(r.scenarioId) ? "first_time" : "known" }));
+    pack.promotion = {
+      ...pack.promotion,
+      paired: true,
+      weighting: "scenario",
+      parts: { known: { weight: 0.5, tol: 0.05, heldoutTol: 0.06, bar: true }, first_time: { weight: 0.5, tol: 0.08, heldoutTol: 0.1, opaque: true } },
+    };
+    const runDir = await mkdtemp(join(tmpdir(), "hegemon-run-"));
+    const ctx = makeContext(pack, "knob", runDir, (l) => lines.push(l));
+    const model = async (system: string, user: string) => {
+      const state = await loadState(ctx);
+      return scriptedModel(pack.scriptedDraft?.(ctx.domain, state?.champion.files ?? {}, 2, 1) ?? [])(system, user);
+    };
+    return { pack, ctx, runDir, lines, model };
+  }
+
+  it("logs both parts, keeps first-time scenarios out of the dossier, and gates on both parts in selection and final", async () => {
+    const { ctx, runDir, lines, model } = await twoPart();
+    const state = await startLineage(ctx);
+    expect(lines.join("\n")).toMatch(/gen 0 seed: dev objective [0-9.]+ \(known [0-9.]+, first_time [0-9.]+\)/);
+    const dossier = await buildDossier(ctx, state, 1);
+    expect(dossier).not.toContain("T301");
+    expect(dossier).toMatch(/first_time [0-9.]+ \(aggregate only\)/);
+    expect(dossier).toContain("dev-a");
+    const record = await runGeneration(ctx, state, { count: 2, model });
+    const promoted = record.candidates.find((c) => c.passed);
+    expect(promoted?.compare?.parts?.first_time).toBeDefined();
+    expect(lines.join("\n")).toMatch(/known [0-9.]+ vs [0-9.]+ \(delta [-0-9.]+, lower [-0-9.]+\); first_time/);
+    await writeFile(join(runDir, "ADOPTION-RULE.md"), "adopt if every criterion holds\n");
+    const result = await finalPass(ctx);
+    expect(Object.keys(result.criteria)).toEqual(expect.arrayContaining(["dev_gain", "dev_parts", "heldout_score", "heldout_parts"]));
+    expect(result.criteria.heldout_score.detail).toMatch(/objective .*\(known .*first_time/);
+    expect(result.comparisons?.heldout.parts?.first_time).toBeDefined();
+    expect(result.arms["champ-heldout"].parts?.first_time).toBeTypeOf("number");
+    expect(result.adopt).toBe(true);
+  });
+
+  it("an opaque scenario id that reaches the dossier fails closed", async () => {
+    const { pack, ctx } = await twoPart();
+    const state = await startLineage(ctx);
+    pack.dossier = async () => "per-scenario note: T302/nominal/reg went 0/3";
+    await expect(buildDossier(ctx, state, 1)).rejects.toThrow(/opaque-part scenario "T302\/nominal\/reg"/);
+  });
+
+  it("parts enter the exam digest only when set", async () => {
+    const { examDigest } = await import("../core/fairness.ts");
+    const { pack } = await twoPart();
+    const withParts = await examDigest(pack);
+    const parts = pack.promotion?.parts;
+    delete pack.promotion?.parts;
+    const without = await examDigest(pack);
+    expect(without).not.toBe(withParts);
+    pack.promotion = { ...pack.promotion, parts };
+    expect(await examDigest(pack)).toBe(withParts);
   });
 });

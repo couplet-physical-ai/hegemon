@@ -63,6 +63,8 @@ export interface RunScore {
   /** Optional per-category scores (e.g. a rubric panel's min over judges). */
   categories?: Record<string, number>;
   valid: boolean;
+  /** The objective part this run's scenario belongs to, when the rule has `parts` (a name in `rule.parts`). */
+  part?: string;
   /** Free-form extras (usd, sim/real, gap, ...); `usd` is summed into spend. */
   metrics?: Record<string, number | string | null>;
 }
@@ -114,6 +116,23 @@ export interface PromotionRule {
    * reported objective and inside `compare`'s bootstrap, in selection and in final alike.
    */
   weighting?: "cell" | "scenario";
+  /**
+   * Optional parts of the objective (e.g. `known` and `first_time`). Every run carries `part`. The objective is
+   * Σ weight × (that part's objective, with `weighting` inside the part); `compare` reports each part's delta and
+   * one-sided lower bound from the same resamples, and a part with `tol` is non-inferior only if its lower bound is
+   * above −tol (dev; `heldoutTol` in the final's held-out comparison). `bar: true` puts the loop's `--bar` on that
+   * part alone. `opaque: true`: the dossier shows that part as an aggregate only (no scenario ids, no per-scenario
+   * numbers), checked fail-closed like held-out. Absent = the single objective, byte-identical to before.
+   */
+  parts?: Record<string, ObjectivePart>;
+}
+
+export interface ObjectivePart {
+  weight: number;
+  tol?: number;
+  heldoutTol?: number;
+  bar?: boolean;
+  opaque?: boolean;
 }
 
 /** Where a pack gate is asked: the dev selection gate, or the final's dev / held-out comparison. */
@@ -133,6 +152,8 @@ export interface MemoryEntry {
   categories: Record<string, number>;
   scoreDelta: number;
   verdict: string;
+  /** With rule.parts: each part's delta (aggregates only). */
+  parts?: Record<string, number>;
 }
 
 export interface DossierContext {

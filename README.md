@@ -27,6 +27,11 @@ test/      core tests (vitest)
    `promotion.weighting: "scenario"`, the mean of per-scenario means, so a pack that runs more reps
    on some scenarios than others still weighs every scenario the same. A pack with uneven reps sets
    `exam.expected` (exact run count per split) for the 90%-valid completeness check.
+   With `promotion.parts` (e.g. `known` and `first_time`, each run tagged `part`), the objective is
+   Σ weight × each part's objective; the same resamples give each part's delta and lower bound, and a
+   part with `tol` must keep its lower bound above −tol (non-inferiority, in selection and in the final;
+   `heldoutTol` on held-out). `bar: true` puts `--bar` on one part; `opaque: true` shows a part to the
+   drafter as an aggregate only (no scenario ids, checked fail-closed). Absent = unchanged.
 5. **Guard**: the best passer must hold the guard scenarios against the gen-0 incumbent.
    Then it is promoted and re-scored once on dev before it becomes the bar.
 6. **Stop**: on a `STOP` file, `--max-usd`, a plateau or the `--bar`.
