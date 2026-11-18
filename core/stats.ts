@@ -12,10 +12,35 @@
  * one past the cap does not); without categories, the run-score mean
  * (rule.weighting "cell", the default) or the mean of per-scenario means
  * (rule.weighting "scenario": every scenario weighs the same whatever its reps).
+ * With rule.parts: Σ weight × each part's objective, each part's delta and lower bound from the same resamples,
+ * and a non-inferiority check per part with a tolerance (partsGate), in selection and final alike.
  */
 
 import { createHash } from "node:crypto";
 import type { PromotionRule, RunScore } from "./pack.ts";
+
+export type Parts = NonNullable<PromotionRule["parts"]>;
+
+/** The rule's objective of these runs (cap, weighting and parts from the rule). */
+export function ruleObjective(runs: RunScore[], rule: PromotionRule): number {
+  return objective(runs, rule.cap ?? Number.POSITIVE_INFINITY, rule.weighting ?? "cell", rule.parts);
+}
+
+/** Each part's objective (weighting inside the part); {} without parts. */
+export function partObjectives(runs: RunScore[], rule: PromotionRule): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const name of Object.keys(rule.parts ?? {})) {
+    out[name] = objective(runs.filter((r) => r.part === name), rule.cap ?? Number.POSITIVE_INFINITY, rule.weighting ?? "cell");
+  }
+  return out;
+}
+
+/** Fail closed: with parts, every run names one of them. */
+export function assertParts(runs: RunScore[], parts: Parts | undefined, what: string): void {
+  if (!parts || Object.keys(parts).length === 0) return;
+  const bad = runs.find((r) => r.part === undefined || !(r.part in parts));
+  if (bad) throw new Error(`${what}: run ${bad.runId} (${bad.scenarioId}) has part ${JSON.stringify(bad.part)}, not one of ${Object.keys(parts).join(", ")}`);
+}
 
 export const DEFAULT_PROMOTION: PromotionRule = {
   confidence: 0.9,
@@ -59,7 +84,11 @@ export function scoreMean(runs: RunScore[]): number {
 
 export type Weighting = NonNullable<PromotionRule["weighting"]>;
 
-export function objective(runs: RunScore[], cap = Number.POSITIVE_INFINITY, weighting: Weighting = "cell"): number {
+export function objective(runs: RunScore[], cap = Number.POSITIVE_INFINITY, weighting: Weighting = "cell", parts?: Parts): number {
+  if (parts && Object.keys(parts).length > 0) {
+    // Σ weight × the part's own objective (an empty part is NaN: no part is silently dropped)
+    return Object.entries(parts).reduce((sum, [name, p]) => sum + p.weight * objective(runs.filter((r) => r.part === name), cap, weighting), 0);
+  }
   const cats = categoryNames(runs);
   if (cats.length === 0) return weighting === "scenario" ? scoreMean(runs) : runs.reduce((sum, r) => sum + r.score, 0) / runs.length;
   const means = categoryMeans(runs);
@@ -74,6 +103,17 @@ export interface Comparison {
   categories: Record<string, { cand: number; champ: number; delta: number }>;
   score: { cand: number; champ: number; delta: number };
   scenarios: string[];
+  n: [number, number];
+  /** Only with rule.parts: each part's objective delta and its one-sided lower bound, from the same resamples. */
+  parts?: Record<string, PartComparison>;
+}
+
+export interface PartComparison {
+  cand: number;
+  champ: number;
+  delta: number;
+  ci90: [number, number];
+  lower: number;
   n: [number, number];
 }
 
@@ -92,6 +132,12 @@ export function compare(cand: RunScore[], champ: RunScore[], rule: PromotionRule
   const w: Weighting = rule.weighting ?? "cell";
   const random = seededRandom(`${rule.seed}:${scenarios.join(",")}`);
   const draw = (rows: RunScore[]) => rows.map(() => rows[Math.floor(random() * rows.length)]);
+  const parts = rule.parts && Object.keys(rule.parts).length > 0 ? rule.parts : undefined;
+  if (parts) {
+    assertParts(cand.filter((r) => r.valid), parts, "compare (candidate)");
+    assertParts(champ.filter((r) => r.valid), parts, "compare (champion)");
+  }
+  const partDiffs: Record<string, number[]> = Object.fromEntries(Object.keys(parts ?? {}).map((p) => [p, [] as number[]]));
   const diffs: number[] = [];
   for (let i = 0; i < rule.resamples; i += 1) {
     let a: RunScore[];
@@ -113,7 +159,10 @@ export function compare(cand: RunScore[], champ: RunScore[], rule: PromotionRule
       a = scenarios.flatMap((s) => draw(cs.get(s) ?? []));
       b = scenarios.flatMap((s) => draw(hs.get(s) ?? []));
     }
-    diffs.push(objective(a, cap, w) - objective(b, cap, w));
+    diffs.push(objective(a, cap, w, parts) - objective(b, cap, w, parts));
+    for (const p of Object.keys(partDiffs)) {
+      partDiffs[p].push(objective(a.filter((r) => r.part === p), cap, w) - objective(b.filter((r) => r.part === p), cap, w));
+    }
   }
   diffs.sort((x, y) => x - y);
   const a = scenarios.flatMap((s) => cs.get(s) ?? []);
@@ -122,11 +171,11 @@ export function compare(cand: RunScore[], champ: RunScore[], rule: PromotionRule
   const mb = categoryMeans(b);
   const categories: Comparison["categories"] = {};
   for (const c of Object.keys(ma)) categories[c] = { cand: r3(ma[c]), champ: r3(mb[c]), delta: r3(ma[c] - mb[c]) };
-  return {
+  const out: Comparison = {
     objective: {
-      cand: r3(objective(a, cap, w)),
-      champ: r3(objective(b, cap, w)),
-      delta: r3(objective(a, cap, w) - objective(b, cap, w)),
+      cand: r3(objective(a, cap, w, parts)),
+      champ: r3(objective(b, cap, w, parts)),
+      delta: r3(objective(a, cap, w, parts) - objective(b, cap, w, parts)),
       ci90: [r3(quantile(diffs, 0.05)), r3(quantile(diffs, 0.95))],
       lower: r3(quantile(diffs, 1 - rule.confidence)),
     },
@@ -135,6 +184,42 @@ export function compare(cand: RunScore[], champ: RunScore[], rule: PromotionRule
     scenarios,
     n: [a.length, b.length],
   };
+  if (parts) {
+    out.parts = {};
+    for (const [p, d] of Object.entries(partDiffs)) {
+      d.sort((x, y) => x - y);
+      const pa = a.filter((r) => r.part === p);
+      const pb = b.filter((r) => r.part === p);
+      out.parts[p] = {
+        cand: r3(objective(pa, cap, w)),
+        champ: r3(objective(pb, cap, w)),
+        delta: r3(objective(pa, cap, w) - objective(pb, cap, w)),
+        ci90: [r3(quantile(d, 0.05)), r3(quantile(d, 0.95))],
+        lower: r3(quantile(d, 1 - rule.confidence)),
+        n: [pa.length, pb.length],
+      };
+    }
+  }
+  return out;
+}
+
+/**
+ * Non-inferiority of every part with a tolerance: its one-sided lower bound (the same resamples and confidence as
+ * the objective's) must be above −tol (`tol` on dev, `heldoutTol` on held-out). The same code in selection and final.
+ */
+export function partsGate(cmp: Comparison, rule: PromotionRule, split: "dev" | "heldout" = "dev"): GateVerdict {
+  const reasons: string[] = [];
+  for (const [name, p] of Object.entries(rule.parts ?? {})) {
+    const tol = split === "heldout" ? p.heldoutTol : p.tol;
+    if (tol === undefined) continue;
+    const c = cmp.parts?.[name];
+    if (!c) {
+      reasons.push(`part ${name}: no paired runs`);
+      continue;
+    }
+    if (!(c.lower > -tol)) reasons.push(`part ${name} lower bound ${c.lower} <= -${tol} (delta ${c.delta})`);
+  }
+  return { passed: reasons.length === 0, reasons };
 }
 
 /**
@@ -167,6 +252,7 @@ export interface GateVerdict {
 export function selectionGate(cmp: Comparison, rule: PromotionRule): GateVerdict {
   const reasons: string[] = [];
   if (!(cmp.objective.lower > 0)) reasons.push(`objective lower bound ${cmp.objective.lower} <= 0`);
+  if (rule.parts) reasons.push(...partsGate(cmp, rule, "dev").reasons);
   if (rule.dropTol !== undefined) {
     for (const [c, v] of Object.entries(cmp.categories)) {
       if (v.delta < -rule.dropTol) reasons.push(`${c} fell ${v.delta} (> ${rule.dropTol})`);

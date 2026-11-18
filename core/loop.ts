@@ -24,7 +24,18 @@ import { assertDomainFiles, assertNoHeldout, examDigest, examLeaks, loadDomainFi
 import { tryAppendLedgerEvents } from "./ledger.ts";
 import type { CandidateRef, Domain, Files, MemoryEntry, Pack, PromotionRule, RunScore, Split } from "./pack.ts";
 import { appendSpend, spendTotal } from "./spend.ts";
-import { categoryMeans, compare, DEFAULT_PROMOTION, guardGate, objective, scoreMean, selectionGate, type Comparison } from "./stats.ts";
+import {
+  categoryMeans,
+  compare,
+  DEFAULT_PROMOTION,
+  guardGate,
+  partObjectives,
+  partsGate,
+  ruleObjective,
+  scoreMean,
+  selectionGate,
+  type Comparison,
+} from "./stats.ts";
 
 export interface State {
   pack: string;
@@ -160,7 +171,7 @@ export async function startLineage(ctx: Context): Promise<State> {
   };
   await saveState(ctx, state);
   ctx.log(
-    `gen 0 seed: dev objective ${objective(state.championRuns, ctx.rule.cap, ctx.rule.weighting).toFixed(3)}, dev score ${scoreMean(state.championRuns).toFixed(4)}, guard ${state.incumbentGuard.toFixed(4)}`,
+    `gen 0 seed: dev objective ${ruleObjective(state.championRuns, ctx.rule).toFixed(3)}${partsNote(state.championRuns, ctx.rule)}, dev score ${scoreMean(state.championRuns).toFixed(4)}, guard ${state.incumbentGuard.toFixed(4)}`,
   );
   await tryAppendLedgerEvents(ctx.runDir, [
     {
@@ -176,6 +187,22 @@ export async function startLineage(ctx: Context): Promise<State> {
   return state;
 }
 
+/** " (known 0.912, first_time 0.433)" with rule.parts; "" without. */
+function partsNote(runs: RunScore[], rule: Context["rule"]): string {
+  const p = partObjectives(runs, rule);
+  return Object.keys(p).length ? ` (${Object.entries(p).map(([k, v]) => `${k} ${v.toFixed(3)}`).join(", ")})` : "";
+}
+
+/** Fail closed: no scenario id of an opaque part reaches the drafter (aggregate numbers only). */
+export function assertNoOpaque(rule: Context["rule"], runs: RunScore[], text: string, what: string): void {
+  const opaque = new Set(Object.entries(rule.parts ?? {}).filter(([, p]) => p.opaque).map(([k]) => k));
+  if (opaque.size === 0) return;
+  const hit = [...new Set(runs.filter((r) => r.part !== undefined && opaque.has(r.part)).map((r) => r.scenarioId))].find(
+    (id) => id.length >= 4 && text.includes(id),
+  );
+  if (hit) throw new Error(`${what} carries the opaque-part scenario "${hit}"; refusing to send it to the drafter`);
+}
+
 function table(runs: RunScore[]): string {
   const cats = Object.keys(categoryMeans(runs));
   const lines = [`| scenario | runs | score | ${cats.join(" | ")} |`, `|---|---|---|${cats.map(() => "---|").join("")}`];
@@ -189,12 +216,17 @@ function table(runs: RunScore[]): string {
 
 export async function buildDossier(ctx: Context, state: State, generation: number): Promise<string> {
   const champ = state.championRuns;
+  const opaque = new Set(Object.entries(ctx.rule.parts ?? {}).filter(([, p]) => p.opaque).map(([k]) => k));
+  const shown = opaque.size ? champ.filter((r) => !(r.part !== undefined && opaque.has(r.part))) : champ;
+  const partLine = Object.keys(ctx.rule.parts ?? {}).length
+    ? ` Objective parts: ${Object.entries(partObjectives(champ, ctx.rule)).map(([k, v]) => `${k} ${v.toFixed(3)}${opaque.has(k) ? " (aggregate only)" : ""}`).join(", ")}.`
+    : "";
   const parts = [
     `## Champion ${state.champion.id} "${state.champion.label}" (since gen ${state.champion.sinceGen})`,
     "",
-    `Dev objective ${objective(champ, ctx.rule.cap, ctx.rule.weighting).toFixed(3)}, dev score ${scoreMean(champ).toFixed(4)}. Per scenario (means over runs):`,
+    `Dev objective ${ruleObjective(champ, ctx.rule).toFixed(3)}, dev score ${scoreMean(shown).toFixed(4)}.${partLine} Per scenario (means over runs${opaque.size ? `; ${[...opaque].join(", ")} not listed` : ""}):`,
     "",
-    table(champ),
+    table(shown),
     "",
   ];
   if (state.memory.length > 0) {
@@ -203,6 +235,7 @@ export async function buildDossier(ctx: Context, state: State, generation: numbe
       parts.push(
         `- gen ${m.gen} ${m.id} "${m.label}": objective ${m.delta >= 0 ? "+" : ""}${m.delta.toFixed(3)} (CI90 ${m.ci[0].toFixed(3)}..${m.ci[1].toFixed(3)}), score ${m.scoreDelta >= 0 ? "+" : ""}${m.scoreDelta.toFixed(4)}` +
           (Object.keys(m.categories).length ? `, ${Object.entries(m.categories).map(([c, d]) => `${c} ${d >= 0 ? "+" : ""}${d.toFixed(2)}`).join(", ")}` : "") +
+          (m.parts && Object.keys(m.parts).length ? `, parts ${Object.entries(m.parts).map(([c, d]) => `${c} ${d >= 0 ? "+" : ""}${d.toFixed(3)}`).join(", ")}` : "") +
           `; ${m.verdict}. Hypothesis: ${m.rationale.slice(0, 600)}`,
       );
     }
@@ -213,6 +246,7 @@ export async function buildDossier(ctx: Context, state: State, generation: numbe
     : "";
   const dossier = [...parts, extra].join("\n");
   assertNoHeldout(ctx.pack.exam, dossier, "the dossier");
+  assertNoOpaque(ctx.rule, champ, dossier, "the dossier");
   return dossier;
 }
 
@@ -237,7 +271,7 @@ async function reevaluate(ctx: Context, state: State): Promise<void> {
   state.championRuns = valid(runs);
   state.needsReeval = false;
   await saveState(ctx, state);
-  ctx.log(`gen ${n} champion re-evaluation: dev objective ${objective(state.championRuns, ctx.rule.cap, ctx.rule.weighting).toFixed(3)}`);
+  ctx.log(`gen ${n} champion re-evaluation: dev objective ${ruleObjective(state.championRuns, ctx.rule).toFixed(3)}${partsNote(state.championRuns, ctx.rule)}`);
 }
 
 export async function runGeneration(ctx: Context, state: State, options: GenerationOptions): Promise<GenerationRecord> {
@@ -364,7 +398,9 @@ async function evaluateGeneration(
     }
     record.candidates.push({ id: c.id, label: c.label, compare: cmp, gate: gate.reasons, passed: gate.passed });
     ctx.log(
-      `gen ${n} ${c.id}: objective ${cmp.objective.cand} vs ${cmp.objective.champ} (delta ${cmp.objective.delta}, lower ${cmp.objective.lower}); ${gate.passed ? "PASS" : `fail (${gate.reasons.join("; ")})`}`,
+      `gen ${n} ${c.id}: objective ${cmp.objective.cand} vs ${cmp.objective.champ} (delta ${cmp.objective.delta}, lower ${cmp.objective.lower})` +
+        (cmp.parts ? `; ${Object.entries(cmp.parts).map(([k, v]) => `${k} ${v.cand} vs ${v.champ} (delta ${v.delta}, lower ${v.lower})`).join("; ")}` : "") +
+        `; ${gate.passed ? "PASS" : `fail (${gate.reasons.join("; ")})`}`,
     );
   }
   const passing = record.candidates
@@ -398,6 +434,7 @@ async function evaluateGeneration(
       ci: rc.compare.objective.ci90,
       categories: Object.fromEntries(Object.entries(rc.compare.categories).map(([k, v]) => [k, v.delta])),
       scoreDelta: rc.compare.score.delta,
+      ...(rc.compare.parts ? { parts: Object.fromEntries(Object.entries(rc.compare.parts).map(([k, v]) => [k, v.delta])) } : {}),
       verdict: winner?.id === c.id ? "PROMOTED" : rc.passed ? "passed selection, failed the guard gate" : "not promoted",
     });
   }
@@ -440,7 +477,7 @@ export async function climb(ctx: Context, options: ClimbOptions): Promise<string
       if (spent.usd >= options.maxUsd) return `budget: $${spent.usd} >= $${options.maxUsd}`;
     }
     if (state.streak >= ctx.rule.plateau) return `plateau: ${state.streak} generations without a promotion`;
-    if (options.bar !== undefined && state.promotions.length > 0 && !state.needsReeval && barMet(state.championRuns, options.bar)) {
+    if (options.bar !== undefined && state.promotions.length > 0 && !state.needsReeval && barMet(state.championRuns, options.bar, ctx.rule)) {
       return `bar ${options.bar} met on dev`;
     }
     await runGeneration(ctx, state, options);
@@ -449,16 +486,21 @@ export async function climb(ctx: Context, options: ClimbOptions): Promise<string
   return `ran ${options.generations} generation(s)`;
 }
 
-function barMet(runs: RunScore[], bar: number): boolean {
+function barMet(runs: RunScore[], bar: number, rule?: Context["rule"]): boolean {
+  // With a part marked `bar`, the bar is on that part alone (e.g. the known score; the first-time part is a headline).
+  const barPart = Object.entries(rule?.parts ?? {}).find(([, p]) => p.bar)?.[0];
+  if (barPart !== undefined) return scoreMean(runs.filter((r) => r.part === barPart)) >= bar;
   const means = categoryMeans(runs);
   return Object.keys(means).length > 0 ? Object.values(means).every((m) => m >= bar) : scoreMean(runs) >= bar;
 }
 
 export interface FinalResult {
   rule: { path: string; sha256: string; registeredAt: string };
-  arms: Record<string, { score: number; objective: number; categories: Record<string, number>; runs: string[] }>;
+  arms: Record<string, { score: number; objective: number; categories: Record<string, number>; runs: string[]; parts?: Record<string, number> }>;
   criteria: Record<string, { pass: boolean; detail: string }>;
   adopt: boolean;
+  /** Only with rule.parts: the dev and held-out comparisons behind the criteria (each part's delta and lower bound). */
+  comparisons?: { dev: Comparison; heldout: Comparison };
 }
 
 /**
@@ -486,11 +528,13 @@ export async function finalPass(ctx: Context, adoptGuardTol?: number): Promise<F
   const champGuard = valid(await evaluateArm(ctx, state.champion, "guard", "final-champ-guard", "final"));
   const champHeld = valid(await evaluateArm(ctx, state.champion, "heldout", "final-champ-heldout", "final"));
   const seedHeld = valid(await evaluateArm(ctx, state.seed, "heldout", "final-seed-heldout", "final"));
+  const hasParts = Object.keys(ctx.rule.parts ?? {}).length > 0;
   const arm = (runs: RunScore[]) => ({
     score: scoreMean(runs),
-    objective: objective(runs, ctx.rule.cap, ctx.rule.weighting),
+    objective: ruleObjective(runs, ctx.rule),
     categories: categoryMeans(runs),
     runs: runs.map((r) => r.runId),
+    ...(hasParts ? { parts: partObjectives(runs, ctx.rule) } : {}),
   });
   const dev = compare(champDev, state.seed.devRuns, ctx.rule);
   const seedGuard = scoreMean(state.seed.guardRuns);
@@ -502,16 +546,37 @@ export async function finalPass(ctx: Context, adoptGuardTol?: number): Promise<F
   // (the dodo round-2 bug: a one-sided gate passed +0.01, a two-sided final CI90 read -0.021 on the same data).
   const criteria: FinalResult["criteria"] = {
     dev_gain: {
-      pass: selectionGate(dev, { ...ctx.rule, dropTol: undefined, scoreTol: undefined }).passed,
+      pass: selectionGate(dev, { ...ctx.rule, dropTol: undefined, scoreTol: undefined, parts: undefined }).passed,
       detail: `delta ${dev.objective.delta}, one-sided ${Math.round(ctx.rule.confidence * 100)}% lower ${dev.objective.lower} (CI90 ${dev.objective.ci90.join("..")})`,
     },
     guard: { pass: scoreMean(champGuard) >= seedGuard - tol, detail: `${scoreMean(champGuard).toFixed(4)} vs seed ${seedGuard.toFixed(4)} - ${tol}` },
-    heldout_score: { pass: scoreMean(champHeld) >= scoreMean(seedHeld), detail: `${scoreMean(champHeld).toFixed(4)} vs seed ${scoreMean(seedHeld).toFixed(4)}` },
+    heldout_score: hasParts
+      ? {
+          // with parts the held-out score is the same combined objective (Σ weight × part objective)
+          pass: ruleObjective(champHeld, ctx.rule) >= ruleObjective(seedHeld, ctx.rule),
+          detail: `objective ${ruleObjective(champHeld, ctx.rule).toFixed(4)}${partsNote(champHeld, ctx.rule)} vs seed ${ruleObjective(seedHeld, ctx.rule).toFixed(4)}${partsNote(seedHeld, ctx.rule)}`,
+        }
+      : { pass: scoreMean(champHeld) >= scoreMean(seedHeld), detail: `${scoreMean(champHeld).toFixed(4)} vs seed ${scoreMean(seedHeld).toFixed(4)}` },
     heldout_categories: {
       pass: Object.keys(ch).every((c) => ch[c] >= sh[c] - dropTol),
       detail: Object.keys(ch).map((c) => `${c} ${ch[c].toFixed(2)} vs ${sh[c].toFixed(2)}`).join(", ") || "(no categories)",
     },
   };
+  let heldCmp: Comparison | undefined;
+  if (hasParts) {
+    // Non-inferiority of every part, the selection gate's own code (partsGate), on dev and on held-out.
+    const devParts = partsGate(dev, ctx.rule, "dev");
+    criteria.dev_parts = {
+      pass: devParts.passed,
+      detail: `${Object.entries(dev.parts ?? {}).map(([k, v]) => `${k} delta ${v.delta}, lower ${v.lower}`).join("; ")}${devParts.passed ? "" : `: ${devParts.reasons.join("; ")}`}`,
+    };
+    heldCmp = compare(champHeld, seedHeld, ctx.rule);
+    const heldParts = partsGate(heldCmp, ctx.rule, "heldout");
+    criteria.heldout_parts = {
+      pass: heldParts.passed,
+      detail: `${Object.entries(heldCmp.parts ?? {}).map(([k, v]) => `${k} delta ${v.delta}, lower ${v.lower}`).join("; ")}${heldParts.passed ? "" : `: ${heldParts.reasons.join("; ")}`}`,
+    };
+  }
   if (ctx.pack.gate) {
     const devGate = ctx.pack.gate(champDev, state.seed.devRuns, { phase: "final", split: "dev", rule: ctx.rule });
     const heldGate = ctx.pack.gate(champHeld, seedHeld, { phase: "final", split: "heldout", rule: ctx.rule });
@@ -523,6 +588,7 @@ export async function finalPass(ctx: Context, adoptGuardTol?: number): Promise<F
     arms: { "champ-dev": arm(champDev), "champ-guard": arm(champGuard), "champ-heldout": arm(champHeld), "seed-heldout": arm(seedHeld) },
     criteria,
     adopt: Object.values(criteria).every((c) => c.pass),
+    ...(hasParts && heldCmp ? { comparisons: { dev, heldout: heldCmp } } : {}),
   };
   await writeJson(finalPath, result);
   await tryAppendLedgerEvents(ctx.runDir, [

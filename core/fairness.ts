@@ -92,7 +92,7 @@ export function filesDigest(files: Files): string {
   return hash.digest("hex").slice(0, 16);
 }
 
-/** Digest of the measuring instrument: splits (+ expected run counts and objective weighting when set), instrument
+/** Digest of the measuring instrument: splits (+ expected run counts, objective weighting and parts when set), instrument
  * artifacts, frozen files. */
 export async function examDigest(pack: Pack): Promise<string> {
   const hash = createHash("sha256");
@@ -100,7 +100,10 @@ export async function examDigest(pack: Pack): Promise<string> {
   // Optional measurement fields are hashed only when a pack sets them, so every exam frozen before they existed keeps
   // its digest byte-identical: the expected run counts (uneven reps) and the objective's weighting.
   const weighting = pack.promotion?.weighting;
-  hash.update(JSON.stringify({ dev, guard, heldout, reps, ...(expected ? { expected } : {}), ...(weighting ? { weighting } : {}) }));
+  const parts = pack.promotion?.parts;
+  hash.update(
+    JSON.stringify({ dev, guard, heldout, reps, ...(expected ? { expected } : {}), ...(weighting ? { weighting } : {}), ...(parts ? { parts } : {}) }),
+  );
   for (const domain of pack.domains.filter((d) => d.kind === "instrument").sort((a, b) => a.name.localeCompare(b.name))) {
     hash.update(`\0domain:${domain.name}\0${filesDigest(await loadDomainFiles(domain))}`);
   }
