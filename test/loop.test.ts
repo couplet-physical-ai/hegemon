@@ -1,9 +1,10 @@
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { scriptedModel } from "../core/drafter.ts";
-import { buildDossier, climb, evaluateArm, expectedRuns, finalPass, loadState, makeContext, propose, runGeneration, startLineage } from "../core/loop.ts";
+import { buildDossier, climb, evaluateArm, expectedRuns, finalPass, loadState, makeContext, propose, resumeDrafted, runGeneration, startLineage } from "../core/loop.ts";
 import { readLedger } from "../core/ledger.ts";
 import { spendTotal } from "../core/spend.ts";
 import { toyPack } from "./toy-pack.ts";
@@ -261,5 +262,85 @@ describe("objective parts (rule.parts): known + first-time", () => {
     expect(without).not.toBe(withParts);
     pack.promotion = { ...pack.promotion, parts };
     expect(await examDigest(pack)).toBe(withParts);
+  });
+});
+
+describe("required drafts (Pack.requiredDrafts): slots the pack itself fills", () => {
+  const nine = { label: "pinned-nine", rationale: "a pre-registered candidate the operator requires", files: { "config.json": `${JSON.stringify({ x: 9 })}\n` } };
+
+  async function recordingSetup(hook?: (c: { generation: number; champion: Record<string, string> }) => typeof nine[]) {
+    const { pack, runDir, ctx } = await setup(true);
+    const prompts: { system: string; user: string }[] = [];
+    const linted: string[] = [];
+    pack.lint = (files) => {
+      linted.push(files["config.json"] ?? "");
+      return files["config.json"]?.includes('"x":0}') ? ["x of 0 is refused"] : [];
+    };
+    if (hook) pack.requiredDrafts = (c) => hook(c);
+    const model = async (system: string, user: string) => {
+      prompts.push({ system, user });
+      const count = Number(/Exactly (\d+) candidate/.exec(system)?.[1] ?? 0);
+      const state = await loadState(ctx);
+      return scriptedModel(pack.scriptedDraft?.(ctx.domain, state?.champion.files ?? {}, count, 1) ?? [])(system, user);
+    };
+    return { pack, runDir, ctx, model, prompts, linted };
+  }
+
+  it("absent or []: the drafter's prompt and the generation are exactly as before", async () => {
+    const a = await recordingSetup();
+    const b = await recordingSetup(() => []);
+    const ra = await runGeneration(a.ctx, await startLineage(a.ctx), { count: 2, model: a.model });
+    const rb = await runGeneration(b.ctx, await startLineage(b.ctx), { count: 2, model: b.model });
+    expect(a.prompts).toEqual(b.prompts);
+    expect(a.prompts[0].user).not.toMatch(/already taken/);
+    expect(ra.candidates.map((c) => c.id)).toEqual(rb.candidates.map((c) => c.id));
+    expect(existsSync(join(b.runDir, "gens", "gen-1", "required.json"))).toBe(false);
+  });
+
+  it("puts the required candidate first, lints it first, asks the drafter for the rest and names the taken slot", async () => {
+    const seen: number[] = [];
+    const { runDir, ctx, model, prompts, linted } = await recordingSetup((c) => {
+      seen.push(c.generation);
+      return [{ ...nine, files: { ...c.champion, ...nine.files } }];   // the whole set: only the changed file is kept
+    });
+    const record = await runGeneration(ctx, await startLineage(ctx), { count: 2, model });
+    expect(seen).toEqual([1]);
+    expect(record.candidates).toHaveLength(2);
+    expect(record.candidates[0].label).toBe("pinned-nine");
+    expect(linted[0]).toBe(nine.files["config.json"]);                 // linted like a draft, before any draft
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0].system).toMatch(/Exactly 1 candidate\(s\)/);
+    expect(prompts[0].user).toMatch(/Draft exactly 1 candidate/);
+    expect(prompts[0].user).toContain(`- "pinned-nine": ${nine.rationale}`);
+    const meta = JSON.parse(await readFile(join(runDir, "gens", "gen-1", "cands", record.candidates[0].id, "candidate.json"), "utf8"));
+    expect(meta).toMatchObject({ label: "pinned-nine", changed: ["config.json"], required: true });
+    const other = JSON.parse(await readFile(join(runDir, "gens", "gen-1", "cands", record.candidates[1].id, "candidate.json"), "utf8"));
+    expect(other.required).toBeUndefined();
+    const req = JSON.parse(await readFile(join(runDir, "gens", "gen-1", "required.json"), "utf8"));
+    expect(req.candidates).toEqual([{ label: "pinned-nine", id: record.candidates[0].id, changed: ["config.json"], kept: true, problems: [] }]);
+    const ledger = (await readLedger(runDir)).filter((e) => e.kind === "candidate-drafted").map((e) => e.summary);
+    expect(ledger[0]).toMatch(/required by the pack/);
+    // it resumes like any drafted candidate
+    const resumed = await resumeDrafted(ctx, join(runDir, "gens", "gen-1"));
+    expect(resumed?.map((c) => c.id)).toEqual(record.candidates.map((c) => c.id));
+  });
+
+  it("a required draft the lint refuses is dropped and recorded; the drafter drafts every slot", async () => {
+    const { runDir, ctx, model, prompts } = await recordingSetup(() => [{ ...nine, files: { "config.json": `${JSON.stringify({ x: 0 })}\n` } }]);
+    const record = await runGeneration(ctx, await startLineage(ctx), { count: 2, model });
+    expect(record.candidates.map((c) => c.label)).toEqual(["toward-seven", "away"]);
+    expect(prompts[0].user).not.toMatch(/already taken/);
+    const req = JSON.parse(await readFile(join(runDir, "gens", "gen-1", "required.json"), "utf8"));
+    expect(req.candidates[0]).toMatchObject({ kept: false, problems: ["x of 0 is refused"] });
+  });
+
+  it("no slot left: the drafter is not called; extra required drafts beyond the count are dropped", async () => {
+    const ten = { ...nine, label: "pinned-ten", files: { "config.json": `${JSON.stringify({ x: 10 })}\n` } };
+    const { runDir, ctx, model, prompts } = await recordingSetup(() => [nine, ten, nine]);
+    const record = await runGeneration(ctx, await startLineage(ctx), { count: 1, model });
+    expect(prompts).toHaveLength(0);
+    expect(record.candidates.map((c) => c.label)).toEqual(["pinned-nine"]);
+    const req = JSON.parse(await readFile(join(runDir, "gens", "gen-1", "required.json"), "utf8"));
+    expect(req.candidates.map((c: { kept: boolean }) => c.kept)).toEqual([true, false, false]);
   });
 });
