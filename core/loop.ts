@@ -19,7 +19,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { draftCandidates, type DraftAttempt, type ModelRequest } from "./drafter.ts";
+import { type Candidate, candidateId, draftCandidates, type DraftAttempt, type ModelRequest } from "./drafter.ts";
 import { assertDomainFiles, assertNoHeldout, examDigest, examLeaks, loadDomainFiles } from "./fairness.ts";
 import { tryAppendLedgerEvents } from "./ledger.ts";
 import type { CandidateRef, Domain, Files, MemoryEntry, Pack, PromotionRule, RunScore, Split } from "./pack.ts";
@@ -298,32 +298,46 @@ export async function runGeneration(ctx: Context, state: State, options: Generat
     }
     return [...examLeaks(ctx.pack.exam, files, champion.files), ...(ctx.pack.lint?.(files, champion.files, ctx.domain) ?? [])];
   };
-  const drafted = await draftCandidates(options.model, {
-    generation: n,
-    count: options.count,
-    domainName: ctx.domain.name,
-    skill: await readFile(ctx.domain.skill, "utf8"),
-    objective: ctx.pack.objective,
-    artifacts: ctx.domain.artifacts,
-    champion: champion.files,
-    dossier,
-    validate,
-    onAttempt: async (attempt: DraftAttempt) => {
-      await writeFile(join(gdir, "draft-attempts.jsonl"), `${JSON.stringify(attempt)}\n`, { flag: "a" });
-    },
-  });
+  // The pack's required drafts (Pack.requiredDrafts) take their slots first, linted first; without the hook: [].
+  const required = await requiredCandidates(ctx, n, gdir, champion.files, options.count, validate);
+  const remaining = options.count - required.length;
+  const drafted =
+    remaining > 0
+      ? await draftCandidates(options.model, {
+          generation: n,
+          count: remaining,
+          domainName: ctx.domain.name,
+          skill: await readFile(ctx.domain.skill, "utf8"),
+          objective: ctx.pack.objective,
+          artifacts: ctx.domain.artifacts,
+          champion: champion.files,
+          dossier,
+          validate,
+          ...(required.length > 0 ? { taken: required.map((c) => ({ label: c.label, rationale: c.rationale })) } : {}),
+          onAttempt: async (attempt: DraftAttempt) => {
+            await writeFile(join(gdir, "draft-attempts.jsonl"), `${JSON.stringify(attempt)}\n`, { flag: "a" });
+          },
+        })
+      : [];
   const candidates: (CandidateRef & { rationale: string })[] = [];
-  for (const c of drafted) {
+  const requiredIds = new Set(required.map((c) => c.id));
+  for (const c of [...required, ...drafted.filter((d) => !requiredIds.has(d.id))]) {
     // A candidate carries the whole artifact set: unchanged champion files plus its edits.
     const files = { ...champion.files, ...c.files };
     const dir = join(gdir, "cands", c.id);
-    await writeCandidate(dir, files, { id: c.id, label: c.label, rationale: c.rationale, changed: Object.keys(c.files) });
+    await writeCandidate(dir, files, {
+      id: c.id,
+      label: c.label,
+      rationale: c.rationale,
+      changed: Object.keys(c.files),
+      ...(requiredIds.has(c.id) ? { required: true } : {}),
+    });
     candidates.push({ id: c.id, label: c.label, dir, files, rationale: c.rationale });
   }
   // drafted.json marks the candidate set complete: a lineage that dies after this point resumes the same candidates
   // (their rounds, arms and caches) instead of drafting a new set.
   await writeJson(join(gdir, "drafted.json"), { gen: n, ids: candidates.map((c) => c.id), at: new Date().toISOString() });
-  ctx.log(`gen ${n} drafted: ${candidates.map((c) => `${c.id} "${c.label}"`).join("; ")}`);
+  ctx.log(`gen ${n} drafted: ${candidates.map((c) => `${c.id} "${c.label}"${requiredIds.has(c.id) ? " (required by the pack)" : ""}`).join("; ")}`);
   await tryAppendLedgerEvents(
     ctx.runDir,
     candidates.map((c) => ({
@@ -331,11 +345,46 @@ export async function runGeneration(ctx: Context, state: State, options: Generat
       actor: "hegemon",
       kind: "candidate-drafted" as const,
       subject: c.id,
-      summary: `gen ${n} drafted "${c.label}"`,
+      summary: `gen ${n} drafted "${c.label}"${requiredIds.has(c.id) ? " (required by the pack)" : ""}`,
       generation: n,
     })),
   );
   return evaluateGeneration(ctx, state, options, n, gdir, recordPath, champion, candidates);
+}
+
+/**
+ * The pack's required drafts for generation n (Pack.requiredDrafts): each reduced to the files that differ from the
+ * champion and validated like a draft, in order, before the drafter runs; a refused or duplicate one is dropped, and at
+ * most `count` are kept. Every outcome is recorded in gens/gen-N/required.json. Without the hook (or with []): [] and
+ * nothing is written.
+ */
+export async function requiredCandidates(
+  ctx: Context,
+  n: number,
+  gdir: string,
+  champion: Files,
+  count: number,
+  validate: (files: Files) => string[],
+): Promise<Candidate[]> {
+  if (!ctx.pack.requiredDrafts) return [];
+  const raw = (await ctx.pack.requiredDrafts({ generation: n, domain: ctx.domain, champion, runDir: ctx.runDir })) ?? [];
+  if (raw.length === 0) return [];
+  const out: Candidate[] = [];
+  const record: { label: string; id?: string; changed: string[]; kept: boolean; problems: string[] }[] = [];
+  for (const r of raw) {
+    const files: Files = Object.fromEntries(Object.entries(r.files ?? {}).filter(([path, text]) => champion[path] !== text));
+    const id = candidateId(n, files);
+    let problems: string[];
+    if (!r.label?.trim() || !r.rationale?.trim()) problems = ["a required draft needs a label and a rationale"];
+    else if (out.length >= count) problems = [`no slot left (${count} candidate(s) this generation)`];
+    else if (out.some((c) => c.id === id)) problems = ["a duplicate of an earlier required draft"];
+    else problems = validate(files);
+    record.push({ label: r.label, id, changed: Object.keys(files), kept: problems.length === 0, problems });
+    if (problems.length === 0) out.push({ label: r.label, rationale: r.rationale, files, id });
+    else ctx.log(`gen ${n} required draft "${r.label}" dropped: ${problems.join("; ")}`);
+  }
+  await writeJson(join(gdir, "required.json"), { gen: n, candidates: record, at: new Date().toISOString() });
+  return out;
 }
 
 type Drafted = CandidateRef & { rationale: string };

@@ -165,6 +165,15 @@ export interface DossierContext {
   runDir: string;
 }
 
+/** What a pack decides its required drafts from (Pack.requiredDrafts). */
+export interface RequiredDraftsContext {
+  generation: number;
+  domain: Domain;
+  /** The champion's files this generation's candidates start from. */
+  champion: Files;
+  runDir: string;
+}
+
 export interface Pack {
   name: string;
   dir: string;
@@ -197,6 +206,14 @@ export interface Pack {
   screen?(candidates: CandidateRef[], champion: CandidateRef, generation: number): Promise<string[]>;
   /** Deterministic offline drafts for smoke tests (`--drafter scripted`). */
   scriptedDraft?(domain: Domain, champion: Files, count: number, generation: number): DraftedCandidate[];
+  /**
+   * Optional candidates the pack itself puts into a generation before the drafter drafts the rest (e.g. a candidate a
+   * pre-registered decision requires). Each is kept as the files that differ from the champion, validated and linted
+   * like any draft, first, in order (a refused one is dropped and recorded in gens/gen-N/required.json, never
+   * repaired); at most `count` are kept. The drafter is asked for the remaining slots and told which slots are taken
+   * (label + rationale); with no slot left it is not called. Absent or [] = the generation exactly as before.
+   */
+  requiredDrafts?(context: RequiredDraftsContext): DraftedCandidate[] | Promise<DraftedCandidate[]>;
 }
 
 export interface DraftedCandidate {

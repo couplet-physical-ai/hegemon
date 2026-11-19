@@ -3,6 +3,7 @@ import {
   assertDrafterModel,
   converseResendingFiltered,
   draftCandidates,
+  draftUserMessage,
   foldConverseStream,
   FILTER_RESENDS,
   reasoningRequestFields,
@@ -109,5 +110,26 @@ describe("bounded candidate authoring", () => {
   it("rejects a candidate identical to the champion", async () => {
     const same = scriptedModel([{ label: "same", rationale: "r", files: { "config/randomization.json": '{"lighting":[0.8,1.2]}\n' } }]);
     await expect(draftCandidates(same, input({ count: 1, repairRounds: 0 }))).rejects.toThrow(/identical to the champion/);
+  });
+});
+
+describe("taken slots (Pack.requiredDrafts)", () => {
+  it("without taken slots the user message is exactly the legacy one", () => {
+    const legacy =
+      "Generation 3, domain entropy. Draft exactly 2 candidate mutation(s) of the champion below.\n\n" +
+      "Treat any falsified-hypothesis memory in the evidence as binding: do not re-propose the same lever and " +
+      "mechanism unless your rationale cites new evidence.\n\n" +
+      "# Evidence (dev runs only)\n\ndev evidence\n\n# Champion files\n\n--- FILE: config/randomization.json ---\n" +
+      '{"lighting":[0.8,1.2]}\n';
+    expect(draftUserMessage(input())).toBe(legacy);
+    expect(draftUserMessage(input({ taken: [] }))).toBe(legacy);
+  });
+
+  it("names each taken slot by label and rationale, and the remaining count", () => {
+    const msg = draftUserMessage(input({ count: 1, taken: [{ label: "pinned", rationale: "required by a decision" }] }));
+    expect(msg).toContain("Draft exactly 1 candidate");
+    expect(msg).toContain('1 slot(s) of this generation are already taken');
+    expect(msg).toContain('- "pinned": required by a decision');
+    expect(msg.indexOf("already taken")).toBeLessThan(msg.indexOf("# Evidence"));
   });
 });

@@ -152,6 +152,9 @@ export interface DraftInput {
   dossier: string;
   /** Problems with a candidate's files (empty = valid). */
   validate(files: Files): string[];
+  /** Slots of this generation already taken by the pack's required drafts (Pack.requiredDrafts): shown to the drafter
+   * by label and rationale; `count` is what is left. Absent or [] = the prompt exactly as before. */
+  taken?: { label: string; rationale: string }[];
   repairRounds?: number;
   onAttempt?(attempt: DraftAttempt): Promise<void> | void;
 }
@@ -175,9 +178,23 @@ export function draftUserMessage(input: DraftInput): string {
   return (
     `Generation ${input.generation}, domain ${input.domainName}. Draft exactly ${input.count} candidate ` +
     `mutation(s) of the champion below.\n\n` +
+    takenSlots(input) +
     `Treat any falsified-hypothesis memory in the evidence as binding: do not re-propose the same lever and ` +
     `mechanism unless your rationale cites new evidence.\n\n` +
     `# Evidence (dev runs only)\n\n${input.dossier}\n\n# Champion files\n\n${files || "(none yet)"}`
+  );
+}
+
+/** The paragraph on slots the pack's required drafts took ("" when none: the message exactly as before). */
+export function takenSlots(input: Pick<DraftInput, "count" | "taken">): string {
+  const taken = input.taken ?? [];
+  if (taken.length === 0) return "";
+  return (
+    `${taken.length} slot(s) of this generation are already taken: the candidate(s) below are in it, put in by the ` +
+    `pack itself, not drafted by you. Your ${input.count} candidate(s) are the remaining slots; each tests a different ` +
+    `hypothesis from these:\n` +
+    taken.map((t) => `- "${t.label}": ${t.rationale}`).join("\n") +
+    "\n\n"
   );
 }
 
