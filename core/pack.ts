@@ -194,8 +194,18 @@ export interface Pack {
   evaluate(request: EvaluateRequest): Promise<RunScore[]>;
   /** Extra evidence for the drafter (dev runs only). */
   dossier?(context: DossierContext): Promise<string>;
-  /** Exam leakage or other content checks; returns problems (empty = clean). */
-  lint?(candidate: Files, champion: Files, domain: Domain): string[];
+  /** Exam leakage or other content checks; returns problems (empty = clean). `meta`: the drafted candidate's label,
+   * rationale and declared manifest fields (Pack.draftFields), when the check runs on a draft (absent for packs or
+   * callers that predate it). */
+  lint?(candidate: Files, champion: Files, domain: Domain, meta?: DraftMeta): string[];
+  /**
+   * Optional manifest fields the drafter may declare for each candidate in a domain (name -> one line saying what to
+   * put in it, e.g. `combines` -> "the earlier candidate ids this candidate stacks"). They are asked for in the
+   * response format, kept as JSON values in the candidate's candidate.json (top-level keys) and passed to `lint` as
+   * `meta.fields`. Absent or {} = the prompt and candidate.json exactly as before. Names must not be candidate.json's
+   * own keys (id, label, rationale, changed, required, domain) or the response's (slot, files).
+   */
+  draftFields?(domain: Domain): Record<string, string>;
   /**
    * Extra pre-registered gates beyond the objective (e.g. no drop in a secondary metric, a latency ceiling):
    * reasons the candidate fails, empty = pass. Applied in the dev selection gate and again, with the same code,
@@ -220,4 +230,24 @@ export interface DraftedCandidate {
   label: string;
   rationale: string;
   files: Files;
+  /** The declared manifest fields (Pack.draftFields), when any. */
+  fields?: Record<string, unknown>;
+}
+
+/** What `lint` is told about a drafted candidate besides its files. */
+export interface DraftMeta {
+  label: string;
+  rationale: string;
+  fields: Record<string, unknown>;
+}
+
+/** candidate.json's and the drafter response's own keys: never a Pack.draftFields name. */
+export const RESERVED_DRAFT_FIELDS = ["id", "label", "rationale", "changed", "required", "domain", "slot", "files"];
+
+/** The pack's manifest fields for a domain ({} without the hook); throws on a reserved name. */
+export function draftFieldsFor(pack: Pick<Pack, "draftFields">, domain: Domain): Record<string, string> {
+  const fields = pack.draftFields?.(domain) ?? {};
+  const bad = Object.keys(fields).filter((k) => RESERVED_DRAFT_FIELDS.includes(k) || !/^[a-z][a-z0-9_]*$/.test(k));
+  if (bad.length > 0) throw new Error(`Pack.draftFields: reserved or malformed name(s) ${bad.join(", ")}`);
+  return fields;
 }

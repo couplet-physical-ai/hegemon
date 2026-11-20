@@ -7,6 +7,7 @@ import {
   foldConverseStream,
   FILTER_RESENDS,
   reasoningRequestFields,
+  responseFormat,
   scriptedModel,
   type DraftAttempt,
   type DraftInput,
@@ -131,5 +132,54 @@ describe("taken slots (Pack.requiredDrafts)", () => {
     expect(msg).toContain('1 slot(s) of this generation are already taken');
     expect(msg).toContain('- "pinned": required by a decision');
     expect(msg.indexOf("already taken")).toBeLessThan(msg.indexOf("# Evidence"));
+  });
+});
+
+describe("manifest fields (Pack.draftFields)", () => {
+  const draft = (extra: Record<string, unknown>) => ({
+    label: "wider-lighting", rationale: "dev shows glare misses",
+    files: { "config/randomization.json": '{"lighting":[0.5,1.5]}\n' }, ...extra,
+  });
+
+  it("absent or {}: the response format is exactly as before", () => {
+    const before = responseFormat(2, ["a.json"], [1]);
+    expect(responseFormat(2, ["a.json"], [1], {})).toBe(before);
+    expect(responseFormat(2, ["a.json"], [1], undefined)).toBe(before);
+    expect(before).not.toMatch(/manifest field/);
+  });
+
+  it("asks for the declared fields, keeps them and hands them to validate; undeclared keys are dropped", async () => {
+    const seen: unknown[] = [];
+    const prompts: string[] = [];
+    const model = async (system: string) => {
+      prompts.push(system);
+      return JSON.stringify({ candidates: [draft({ combines: ["g1-a", "g1-b"], other: 1 }), draft({ label: "no-fields", files: { "config/randomization.json": '{"lighting":[0.7,1.1]}\n' } })] });
+    };
+    const out = await draftCandidates(model, input({
+      fields: { combines: "the earlier candidate ids this candidate stacks" },
+      validate: (_files, meta) => {
+        seen.push(meta);
+        return [];
+      },
+    }));
+    expect(prompts[0]).toContain('"combines":<combines>,"files"');
+    expect(prompts[0]).toContain('- "combines": the earlier candidate ids this candidate stacks');
+    expect(out[0].fields).toEqual({ combines: ["g1-a", "g1-b"] });
+    expect(out[1].fields).toBeUndefined();
+    expect(seen).toEqual([
+      { label: "wider-lighting", rationale: "dev shows glare misses", fields: { combines: ["g1-a", "g1-b"] } },
+      { label: "no-fields", rationale: "dev shows glare misses", fields: {} },
+    ]);
+  });
+
+  it("without fields validate is called with the files only, as before", async () => {
+    const calls: number[] = [];
+    await draftCandidates(scriptedModel([draft({ combines: ["x"] }), draft({ label: "b", files: { "config/randomization.json": "{}\n" } })]), input({
+      validate: (...args: unknown[]) => {
+        calls.push(args.length);
+        return [];
+      },
+    }));
+    expect(calls).toEqual([1, 1]);
   });
 });

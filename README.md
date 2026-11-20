@@ -83,7 +83,7 @@ export default function pack(): Pack {
     async evaluate({ candidate, split, scenarios, reps, tag, runDir }) {
       return [{ scenarioId, rep, runId, score, valid, categories?, metrics?: { usd } }];
     },
-    dossier?, lint?, screen?, scriptedDraft?, requiredDrafts?,
+    dossier?, lint?, screen?, scriptedDraft?, requiredDrafts?, draftFields?,
   };
 }
 ```
@@ -92,6 +92,13 @@ export default function pack(): Pack {
 generation (e.g. one a pre-registered decision requires). They take their slots first and are linted like any draft
 (a refused one is dropped and recorded in `gens/gen-N/required.json`); the drafter drafts the remaining slots and is
 told which are taken. Without the hook, or with `[]`, a generation is exactly as before.
+
+`draftFields(domain)` (optional) names manifest fields the drafter may declare per candidate (name -> what to put in
+it, e.g. `combines` -> the earlier candidate ids a combination stacks). They are asked for in the response format,
+kept as top-level keys of the candidate's `candidate.json` and passed to `lint(files, champion, domain, meta)` as
+`meta.fields` (with the label and rationale), so a pack can check a declaration instead of guessing it from the
+files. Core keys (`id`, `label`, `rationale`, `changed`, `required`, `domain`, `slot`, `files`) are refused. Without
+the hook, or with `{}`, the prompt, `lint`'s arguments and `candidate.json` are exactly as before.
 
 Each domain gets one `SKILL.md`, written for the drafter: what the artifact is, which levers
 exist, what counts as cheating. Each pack gets a README that says how to run it, and tests in

@@ -344,3 +344,39 @@ describe("required drafts (Pack.requiredDrafts): slots the pack itself fills", (
     expect(req.candidates.map((c: { kept: boolean }) => c.kept)).toEqual([true, false, false]);
   });
 });
+
+describe("manifest fields (Pack.draftFields)", () => {
+  it("are asked for, kept in candidate.json and passed to lint; absent = as before", async () => {
+    const { pack, runDir, ctx } = await setup(true);
+    const metas: unknown[] = [];
+    pack.draftFields = () => ({ combines: "the earlier candidate ids this candidate stacks" });
+    pack.lint = (_files, _champion, _domain, meta) => {
+      metas.push(meta);
+      return [];
+    };
+    const prompts: string[] = [];
+    const model = async (system: string, user: string) => {
+      prompts.push(system);
+      const count = Number(/Exactly (\d+) candidate/.exec(system)?.[1] ?? 0);
+      const state = await loadState(ctx);
+      const drafts = (pack.scriptedDraft?.(ctx.domain, state?.champion.files ?? {}, count, 1) ?? [])
+        .map((d, i) => (i === 0 ? { ...d, combines: ["g0-x", "g0-y"], id: "not-kept" } : d));
+      return scriptedModel(drafts)(system, user);
+    };
+    const record = await runGeneration(ctx, await startLineage(ctx), { count: 2, model });
+    expect(prompts[0]).toContain('"combines":<combines>,');
+    const meta0 = JSON.parse(await readFile(join(runDir, "gens", "gen-1", "cands", record.candidates[0].id, "candidate.json"), "utf8"));
+    expect(meta0.combines).toEqual(["g0-x", "g0-y"]);
+    expect(meta0.id).toBe(record.candidates[0].id);
+    const meta1 = JSON.parse(await readFile(join(runDir, "gens", "gen-1", "cands", record.candidates[1].id, "candidate.json"), "utf8"));
+    expect(meta1.combines).toBeUndefined();
+    expect(metas).toHaveLength(2);
+    expect((metas[0] as { fields: unknown }).fields).toEqual({ combines: ["g0-x", "g0-y"] });
+  });
+
+  it("a reserved name is refused", async () => {
+    const { pack, ctx } = await setup(true);
+    pack.draftFields = () => ({ label: "x" });
+    await expect(runGeneration(ctx, await startLineage(ctx), { count: 1, model: scriptedModel([]) })).rejects.toThrow(/reserved/);
+  });
+});
