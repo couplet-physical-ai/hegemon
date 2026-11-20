@@ -14,7 +14,7 @@
 import { createHash } from "node:crypto";
 import { BedrockRuntimeClient, ConverseStreamCommand, type ConverseStreamOutput } from "@aws-sdk/client-bedrock-runtime";
 import { filesDigest } from "./fairness.ts";
-import type { DraftedCandidate, Files } from "./pack.ts";
+import type { DraftedCandidate, DraftMeta, Files } from "./pack.ts";
 import { recordConverseUsage, type TokenLedger } from "./spend.ts";
 
 export const DEFAULT_MODEL_ID = "global.anthropic.claude-opus-5-5";
@@ -150,8 +150,10 @@ export interface DraftInput {
   artifacts: string[];
   champion: Files;
   dossier: string;
-  /** Problems with a candidate's files (empty = valid). */
-  validate(files: Files): string[];
+  /** Problems with a candidate's files (empty = valid); `meta`: its label, rationale and declared fields. */
+  validate(files: Files, meta?: DraftMeta): string[];
+  /** Manifest fields the drafter may declare (Pack.draftFields: name -> what to put in it). Absent or {} = as before. */
+  fields?: Record<string, string>;
   /** Slots of this generation already taken by the pack's required drafts (Pack.requiredDrafts): shown to the drafter
    * by label and rationale; `count` is what is left. Absent or [] = the prompt exactly as before. */
   taken?: { label: string; rationale: string }[];
@@ -159,12 +161,18 @@ export interface DraftInput {
   onAttempt?(attempt: DraftAttempt): Promise<void> | void;
 }
 
-export function responseFormat(count: number, artifacts: string[], slots?: number[]): string {
+export function responseFormat(count: number, artifacts: string[], slots?: number[], fields?: Record<string, string>): string {
+  const names = Object.keys(fields ?? {});
+  const shape = names.map((n) => `"${n}":<${n}>,`).join("");
+  const doc = names.length
+    ? `\nOptional manifest field(s), per candidate (leave a field out when it does not apply):\n` +
+      names.map((n) => `- "${n}": ${(fields ?? {})[n]}`).join("\n") + "\n"
+    : "";
   return `
 
 Respond with STRICT JSON only (no markdown fence), shaped as:
-{"candidates":[{${slots ? '"slot":<one of ' + JSON.stringify(slots) + ">," : ""}"label":"short-kebab-label","rationale":"the hypothesis, the dev evidence that motivated it (candidate/scenario/run ids) and what it showed","files":{"<path>":"<COMPLETE new file content>"}}]}
-
+{"candidates":[{${slots ? '"slot":<one of ' + JSON.stringify(slots) + ">," : ""}"label":"short-kebab-label","rationale":"the hypothesis, the dev evidence that motivated it (candidate/scenario/run ids) and what it showed",${shape}"files":{"<path>":"<COMPLETE new file content>"}}]}
+${doc}
 Exactly ${slots ? slots.length : count} candidate(s). Allowed file paths: ${artifacts.join(", ")}.
 A file you do not change is left out. A .json file may be given as a JSON object instead of a string.
 Each candidate tests ONE distinct hypothesis; near-duplicates waste an evaluation.
@@ -207,7 +215,7 @@ function parseResponse(text: string): unknown[] {
   return parsed.candidates;
 }
 
-function toCandidate(raw: unknown, champion: Files): { candidate?: DraftedCandidate; errors: string[] } {
+export function toCandidate(raw: unknown, champion: Files, fieldNames: string[] = []): { candidate?: DraftedCandidate; errors: string[] } {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return { errors: ["candidate is not an object"] };
   const r = raw as { label?: unknown; rationale?: unknown; files?: unknown };
   const errors: string[] = [];
@@ -224,7 +232,13 @@ function toCandidate(raw: unknown, champion: Files): { candidate?: DraftedCandid
   if (Object.keys(files).length > 0 && Object.entries(files).every(([p, c]) => champion[p] === c)) {
     errors.push("candidate is identical to the champion");
   }
-  return errors.length > 0 ? { errors } : { candidate: { label: r.label as string, rationale: r.rationale as string, files }, errors };
+  if (errors.length > 0) return { errors };
+  const declared = Object.fromEntries(fieldNames.filter((n) => (raw as Record<string, unknown>)[n] !== undefined)
+    .map((n) => [n, (raw as Record<string, unknown>)[n]]));
+  return {
+    candidate: { label: r.label as string, rationale: r.rationale as string, files, ...(Object.keys(declared).length ? { fields: declared } : {}) },
+    errors,
+  };
 }
 
 export function candidateId(generation: number, files: Files): string {
@@ -238,7 +252,9 @@ export async function draftCandidates(model: ModelRequest, input: DraftInput): P
   const base = `${input.skill}${input.objective ? `\n\n${input.objective}` : ""}`;
   const accepted = new Map<number, DraftedCandidate>();
   let slots = Array.from({ length: input.count }, (_, i) => i);
-  let system = base + responseFormat(input.count, input.artifacts);
+  const fieldNames = Object.keys(input.fields ?? {});
+  const fields = fieldNames.length ? input.fields : undefined;
+  let system = base + responseFormat(input.count, input.artifacts, undefined, fields);
   let user = draftUserMessage(input);
   for (let round = 0; ; round += 1) {
     const response = await model(system, user);
@@ -263,8 +279,13 @@ export async function draftCandidates(model: ModelRequest, input: DraftInput): P
           errors[slot] = ["missing from the response"];
           continue;
         }
-        const parsed = toCandidate(raw, input.champion);
-        const problems = parsed.candidate ? input.validate(parsed.candidate.files) : parsed.errors;
+        const parsed = toCandidate(raw, input.champion, fieldNames);
+        const c = parsed.candidate;
+        const problems = c
+          ? fieldNames.length
+            ? input.validate(c.files, { label: c.label, rationale: c.rationale, fields: c.fields ?? {} })
+            : input.validate(c.files)
+          : parsed.errors;
         if (parsed.candidate && problems.length === 0) accepted.set(slot, parsed.candidate);
         else {
           errors[slot] = problems;
@@ -293,7 +314,7 @@ export async function draftCandidates(model: ModelRequest, input: DraftInput): P
       );
     }
     slots = unresolved;
-    system = base + responseFormat(input.count, input.artifacts, slots);
+    system = base + responseFormat(input.count, input.artifacts, slots, fields);
     user =
       `Generation ${input.generation} candidate REPAIR. Repair ONLY slots [${slots.join(", ")}]; the others are accepted.\n\n` +
       `Validation errors:\n${slots.map((s) => `- slot ${s}: ${errors[s].join("; ")}`).join("\n")}\n\n` +

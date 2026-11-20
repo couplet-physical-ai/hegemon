@@ -22,7 +22,8 @@ import { dirname, join } from "node:path";
 import { type Candidate, candidateId, draftCandidates, type DraftAttempt, type ModelRequest } from "./drafter.ts";
 import { assertDomainFiles, assertNoHeldout, examDigest, examLeaks, loadDomainFiles } from "./fairness.ts";
 import { tryAppendLedgerEvents } from "./ledger.ts";
-import type { CandidateRef, Domain, Files, MemoryEntry, Pack, PromotionRule, RunScore, Split } from "./pack.ts";
+import type { CandidateRef, Domain, DraftMeta, Files, MemoryEntry, Pack, PromotionRule, RunScore, Split } from "./pack.ts";
+import { draftFieldsFor, RESERVED_DRAFT_FIELDS } from "./pack.ts";
 import { appendSpend, spendTotal } from "./spend.ts";
 import {
   categoryMeans,
@@ -92,6 +93,11 @@ async function writeJson(path: string, value: unknown): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   await writeFile(`${path}.tmp`, `${JSON.stringify(value, null, 1)}\n`);
   await rename(`${path}.tmp`, path);
+}
+
+/** The declared manifest fields a candidate.json keeps: only the pack's names (Pack.draftFields), never a core key. */
+function declaredFields(declared: Record<string, unknown> | undefined, names: Record<string, string>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(declared ?? {}).filter(([k]) => k in names && !RESERVED_DRAFT_FIELDS.includes(k)));
 }
 
 async function writeCandidate(dir: string, files: Files, meta: Record<string, unknown>): Promise<void> {
@@ -290,14 +296,17 @@ export async function runGeneration(ctx: Context, state: State, options: Generat
   const dossier = await buildDossier(ctx, state, n);
   await mkdir(gdir, { recursive: true });
   await writeFile(join(gdir, "dossier.md"), dossier);
-  const validate = (files: Files): string[] => {
+  const validate = (files: Files, meta?: DraftMeta): string[] => {
     try {
       assertDomainFiles(ctx.domain, files, champion.files, ctx.pack.frozen);
     } catch (error) {
       return [error instanceof Error ? error.message : String(error)];
     }
-    return [...examLeaks(ctx.pack.exam, files, champion.files), ...(ctx.pack.lint?.(files, champion.files, ctx.domain) ?? [])];
+    return [...examLeaks(ctx.pack.exam, files, champion.files),
+      ...((meta ? ctx.pack.lint?.(files, champion.files, ctx.domain, meta) : ctx.pack.lint?.(files, champion.files, ctx.domain)) ?? [])];
   };
+  // Pack.draftFields: manifest fields the drafter may declare (absent or {}: the prompt exactly as before)
+  const fields = draftFieldsFor(ctx.pack, ctx.domain);
   // The pack's required drafts (Pack.requiredDrafts) take their slots first, linted first; without the hook: [].
   const required = await requiredCandidates(ctx, n, gdir, champion.files, options.count, validate);
   const remaining = options.count - required.length;
@@ -313,6 +322,7 @@ export async function runGeneration(ctx: Context, state: State, options: Generat
           champion: champion.files,
           dossier,
           validate,
+          ...(Object.keys(fields).length > 0 ? { fields } : {}),
           ...(required.length > 0 ? { taken: required.map((c) => ({ label: c.label, rationale: c.rationale })) } : {}),
           onAttempt: async (attempt: DraftAttempt) => {
             await writeFile(join(gdir, "draft-attempts.jsonl"), `${JSON.stringify(attempt)}\n`, { flag: "a" });
@@ -326,6 +336,7 @@ export async function runGeneration(ctx: Context, state: State, options: Generat
     const files = { ...champion.files, ...c.files };
     const dir = join(gdir, "cands", c.id);
     await writeCandidate(dir, files, {
+      ...declaredFields(c.fields, fields),
       id: c.id,
       label: c.label,
       rationale: c.rationale,
@@ -364,7 +375,7 @@ export async function requiredCandidates(
   gdir: string,
   champion: Files,
   count: number,
-  validate: (files: Files) => string[],
+  validate: (files: Files, meta?: DraftMeta) => string[],
 ): Promise<Candidate[]> {
   if (!ctx.pack.requiredDrafts) return [];
   const raw = (await ctx.pack.requiredDrafts({ generation: n, domain: ctx.domain, champion, runDir: ctx.runDir })) ?? [];
@@ -378,9 +389,9 @@ export async function requiredCandidates(
     if (!r.label?.trim() || !r.rationale?.trim()) problems = ["a required draft needs a label and a rationale"];
     else if (out.length >= count) problems = [`no slot left (${count} candidate(s) this generation)`];
     else if (out.some((c) => c.id === id)) problems = ["a duplicate of an earlier required draft"];
-    else problems = validate(files);
+    else problems = r.fields ? validate(files, { label: r.label, rationale: r.rationale, fields: r.fields }) : validate(files);
     record.push({ label: r.label, id, changed: Object.keys(files), kept: problems.length === 0, problems });
-    if (problems.length === 0) out.push({ label: r.label, rationale: r.rationale, files, id });
+    if (problems.length === 0) out.push({ label: r.label, rationale: r.rationale, files, id, ...(r.fields ? { fields: r.fields } : {}) });
     else ctx.log(`gen ${n} required draft "${r.label}" dropped: ${problems.join("; ")}`);
   }
   await writeJson(join(gdir, "required.json"), { gen: n, candidates: record, at: new Date().toISOString() });
