@@ -64,6 +64,7 @@ pass `--drafter scripted`, which uses the pack's `scriptedDraft`.
 | pack | what it improves | evaluator | run |
 |---|---|---|---|
 | [ender](packs/ender/README.md) | Ender's prompts (plant-agent), plus 6 exam domains | LOCAL lanes + the frozen rubric panel | `packs/ender/parity/parity.sh` (dry), then `run --pack packs/ender --domain harness` |
+| [recovery](packs/recovery/README.md) | the live recovery agent's prompt, tool texts, notes and knobs | arch-bench `python3 -m learning.arch.poc.receval run` on the sim boxes ([CONTRACT](packs/recovery/CONTRACT.md)); `REC_FAKE=1` = the same-CLI fake | `run --pack packs/recovery --domain agent --drafter scripted` (with `REC_FAKE=1`) |
 | [dodo](packs/dodo/README.md) | robot training data entropy, training recipe, chaos proposals | arch-bench `python -m learning.arch.cli gen-data` / `train` / `bench` ([CONTRACT](packs/dodo/CONTRACT.md)); the same-CLI fake by default | `run --pack packs/dodo --domain entropy --drafter scripted` |
 
 ## Add a pack

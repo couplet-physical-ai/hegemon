@@ -1,0 +1,11 @@
+{
+ "max_moves": 25,
+ "max_sim_s": 600.0,
+ "max_calls": 45,
+ "refusal_note_after": 3,
+ "refusal_radius_cm": 3.0,
+ "giveup_refusals": 1,
+ "sensor_done_refusals": 2,
+ "jev_p_done": 0.5,
+ "handback_disagree": "second_look"
+}

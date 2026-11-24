@@ -1,0 +1,42 @@
+{
+ "look_top": {
+  "description": "Fresh pole-camera view of the work area with the 5 cm grid, plus the robot's own detections (balls B#, free boat spots S#) and sensors. park=true first moves arms that hold nothing to their rest pose so they do not hide the bench (a move).",
+  "args": {}
+ },
+ "look_wrist": {
+  "description": "Move one arm so its wrist camera looks straight down at the point (x, y) on the bench from height_cm above it (planned, collision-checked), and return that close-up with what it detects there.",
+  "args": {}
+ },
+ "move": {
+  "description": "Move a gripper, pointing straight down, so its TCP is at (x, y, z). straight=false: a planned collision-free path. straight=true: a straight line at contact speed (<= 15 cm), for the last centimetres near objects. yaw_deg = direction of the gripper's forward axis in the table plane (fingers close across it); omit to let the planner choose.",
+  "args": {}
+ },
+ "gripper": {
+  "description": "Open or close a gripper to an opening in mm between the fingers (0 = closed, about 88 = fully open). Closing stops on whatever is between the fingers; the reply gives the opening reached and whether the gripper reads closed on an object.",
+  "args": {}
+ },
+ "push": {
+  "description": "Push with the closed fingertips: the arm goes above (x0, y0), lowers the fingertips to tip_height_mm above the table, moves them in a straight line to (x1, y1) at contact speed, then lifts. Use it to nudge the ball (e.g. away from a wall: fingertips above the wall's rim catch the ball's upper part). Start a little before the object, end a little after where it should go. Max 15 cm.",
+  "args": {}
+ },
+ "pick": {
+  "description": "The routine's own grasp of the ball at an observed point: wrist-camera look at (x, y), fit the ball, top-down approach, gentle close, lift 8 cm, hold check. yaw_deg fixes the gripper's forward axis (fingers close across it); omit to let the routine choose. Works on the bench too, not only in the dish. straddle=true: for a ball beside a wall, rim or cable that the plain pick refuses: the fingers go down on either side of the ball along the wall / cable (the angle whose fingers land on the lowest surface), tips raised over a cable up to 12 mm; refused when every angle puts a finger on a dish wall (> 17 mm; push the ball off it first).",
+  "args": {}
+ },
+ "put_down": {
+  "description": "Carry the held ball (collision-free plan) above (x, y), lower it onto the surface there, release, retreat and park that arm (the gripper stays open); the reply says where the pole camera then sees the ball. In the boat, give a free spot's coordinates (S# from look_top). Also the way to hand the ball over: put it down on bare flat bench where both arms are <= 45 cm and >= 4 cm from any wall or object (not in the dish), then pick with the other arm.",
+  "args": {}
+ },
+ "rerun_skill": {
+  "description": "Run the robot's scripted routine for the task again from a fresh look (it opens both grippers, parks, looks, picks, places, verifies). Use it once you have removed the cause of its failure.",
+  "args": {}
+ },
+ "park": {
+  "description": "Move an arm (or both) to its rest pose, clear of the bench and the cameras. An arm that holds the ball keeps holding it.",
+  "args": {}
+ },
+ "done": {
+  "description": "End the recovery. status=fixed: the task's goal state is reached (hand back to the routine). status=give_up: it cannot be fixed; the robot parks and flags a person.",
+  "args": {}
+ }
+}

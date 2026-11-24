@@ -1,0 +1,27 @@
+{
+ "_doc": "Recovery-agent exam (rec-hegemon). scenario = split/family, a cell = one rep (rep = index in the family's list of the split's cells file, file order). dev = exam/dev_cells.json (the 94 cells Jane failed, runs/recovery/cells_janerec_fail94.json, family other:* -> other); guard = exam/guard_cells.json (the 60 Jane passed); held-out = heldout_cells, read only by final, sealed outside the pack.",
+ "dev": [
+  "dev/no_arm",
+  "dev/walls",
+  "dev/pregrasp",
+  "dev/no_ball",
+  "dev/other"
+ ],
+ "guard": [
+  "guard/passed"
+ ],
+ "heldout": [
+  "heldout/no_arm",
+  "heldout/walls",
+  "heldout/pregrasp",
+  "heldout/no_ball",
+  "heldout/other"
+ ],
+ "reps": 1,
+ "expected": {
+  "dev": 94,
+  "guard": 60
+ },
+ "heldout_cells": "/home/crijock/exowatt/_work/arch-bench/runs/rec-hegemon/vault/heldout_cells.json",
+ "heldout_rule": "PENDING (agent in charge)"
+}
