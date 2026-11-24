@@ -245,18 +245,34 @@ function readMoves(armDir: string, rel: string): { tool?: string; args?: unknown
   }
 }
 
-function cellBlock(armDir: string, c: Cell): string {
+/** receval's per-cell sim outcome label (scoring only; never shown to the agent). Local so score.ts (exam digest) stays frozen. */
+type DossierCell = Cell & { referee?: { failure_mode?: string | null; ball_start?: string | null; ball_end?: string | null } };
+
+/** The trigger (first message) from its pole-camera paragraph on, else its tail. */
+function triggerTail(text: unknown): string {
+  const t = String(text ?? "");
+  const i = t.indexOf("What the pole camera");
+  return cut(i >= 0 ? t.slice(i) : t.slice(-900), 900);
+}
+
+function cellBlock(armDir: string, c: DossierCell): string {
   const lines = [`### ${c.condition} s${c.seed} (${c.family})${c.false_fixed ? " FALSE FIXED" : ""}${c.agent_loss ? " AGENT LOSS" : ""}`];
   (c.recoveries ?? []).forEach((r, i) => {
     lines.push(`- recovery ${i + 1}: routine failure "${cut(r.failure, 300)}"`);
     const file = c.moves_files?.[i];
     for (const m of file ? readMoves(armDir, file) : []) {
-      if (m.tool === "(trigger)") continue;
-      lines.push(`  - ${m.tool}(${cut(JSON.stringify(m.args ?? {}), 160)}) ${m.ok === false ? "FAILED" : "ok"}: ${cut(m.text)}`);
+      if (m.tool === "(trigger)") {
+        lines.push(`  - first message: ${triggerTail(m.text)}`);
+        continue;
+      }
+      lines.push(`  - ${m.tool}(${cut(JSON.stringify(m.args ?? {}), 160)}) ${m.ok === false ? "FAILED" : "ok"}: ${cut(m.text, m.ok === false ? 420 : 240)}`);
     }
     lines.push(`  - end: ${r.status}, ${r.moves ?? "?"} moves, ${r.calls ?? "?"} calls, ${r.sim_s ?? "?"} s, by ${r.handback_by ?? "?"}: ${cut(r.reason, 300)}`);
   });
   lines.push(`- episode: ${c.success ? "success" : "FAILED"}, ${c.calls ?? "?"} calls, ${c.tokens ?? "?"} tokens`);
+  const ref = c.referee;
+  if (ref)
+    lines.push(`- outcome label (scoring only; the agent never sees it): ball at recovery start: ${ref.ball_start ?? "?"}, at the end: ${ref.ball_end ?? "?"}, failure mode: ${ref.failure_mode || "none"}`);
   return lines.join("\n");
 }
 
@@ -291,7 +307,7 @@ export async function recoveryDossier(ctx: Pick<DossierContext, "championRuns" |
   const notFixed = cells.filter((c) => c.valid && c.triggered && !c.success);
   const costly = cells.filter((c) => c.valid && fixed(c)).sort((a, b) => (b.tokens ?? 0) - (a.tokens ?? 0) || (b.calls ?? 0) - (a.calls ?? 0)).slice(0, 10);
   const blocks = [
-    `\n## Triggered and not fixed (all ${notFixed.length}): tool sequences, replies cut to 240 chars`,
+    `\n## Triggered and not fixed (all ${notFixed.length}): tool sequences, replies cut to 240 chars (failed or refused: 420)`,
     ...notFixed.map((c) => cellBlock(armDir, c)),
     `\n## The ${costly.length} most expensive fixed cells (by tokens)`,
     ...costly.map((c) => cellBlock(armDir, c)),

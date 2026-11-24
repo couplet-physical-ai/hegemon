@@ -157,12 +157,17 @@ describe("recovery evaluate + dossier (fake receval)", () => {
     const text = await recoveryDossier({ championRuns: champ, runDir, memory: [{ id: "g1-abc", label: "worse-one" } as any] }, "/vault");
     expect(text).toContain(`### ${nf.condition} s${nf.seed} (${nf.family})`);
     expect(text).toMatch(/- (look_top|pick)\(\{"arm":"left"\}\) (ok|FAILED): fake reply 1 x+\.\.\./);
+    expect(text).toMatch(/- first message: What the pole camera sees: the ball \w+/);
+    expect(text).not.toContain("The routine stopped without success");
+    expect(text).toMatch(/- outcome label \(scoring only; the agent never sees it\): ball at recovery start: (bench|floor), at the end: (bench|floor), failure mode: ball_\w+/);
+    expect(text).toMatch(/FAILED: fake reply \d+ x{300}$/m); // failed replies keep 420 chars
+    expect(text).toMatch(/ ok: fake reply \d+ x+\.\.\.$/m); // ok replies are cut at 240
     expect(text).toContain("| g1-g1-abc-dev | worse-one |");
     expect(text).toContain("most expensive fixed");
     expect(text).not.toContain("SECRET_THINKING");
     expect(text).not.toContain("heldout/");
     expect(text.length).toBeLessThanOrEqual(150000);
-    expect(Math.max(...text.split("\n").map((l) => l.length))).toBeLessThan(600);
+    expect(Math.max(...text.split("\n").map((l) => l.length))).toBeLessThan(1000);
   });
 });
 

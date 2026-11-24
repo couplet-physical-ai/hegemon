@@ -63,7 +63,9 @@ def cell(sha, text, row, arm_dir):
                      "handback_by": "agent + Jev" if status == "fixed" else "agent", "reason": f"fake {status}",
                      "failure": failure})
         rel = os.path.join("boxes", "fake", cond.replace(":", "_"), f"s{seed}", "recovery", "01", "moves.json")
-        log = [{"n": 0, "tool": "(trigger)", "text": failure}]
+        log = [{"n": 0, "tool": "(trigger)", "ok": True,
+                "text": f"The routine stopped without success. Its own failure: {failure}.\n\nWhat the pole camera sees: the ball "
+                        + ("on the bench" if fam != "no_ball" else "nowhere") + ", fake frame " + "y" * 200}]
         log += [{"n": i + 1, "tool": TOOLS[i % len(TOOLS)], "args": {"arm": "left"}, "ok": u("ok", sha, cond, seed, i) > 0.2,
                  "text": f"fake reply {i + 1} " + "x" * 300} for i in range(min(moves, 8))]
         write_json(os.path.join(arm_dir, rel), {"summary": recs[0], "moves": log})
@@ -72,6 +74,9 @@ def cell(sha, text, row, arm_dir):
             "invalid_reason": None if valid else "fake fail-open error", "success": success, "triggered": triggered,
             "recoveries": recs, "false_fixed": false_fixed,
             "harm": {"dish_mm": 0.0, "boat_mm": 0.0, "ball_off_bench": over_bar, "over_bar": over_bar},
+            "referee": {"failure_mode": None if success else ("ball_on_floor" if over_bar else "ball_not_in_boat"),
+                        "ball_start": ("bench" if fam != "no_ball" else "floor") if triggered else None,
+                        "ball_end": "boat" if success else ("floor" if over_bar else "bench")},
             "agent_loss": false_fixed or over_bar, "calls": calls, "tokens": calls * 9000, "wall_s": 300.0 + 40.0 * moves,
             "box": "fake", "moves_files": files}
 
