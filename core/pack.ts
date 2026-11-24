@@ -224,7 +224,27 @@ export interface Pack {
    * (label + rationale); with no slot left it is not called. Absent or [] = the generation exactly as before.
    */
   requiredDrafts?(context: RequiredDraftsContext): DraftedCandidate[] | Promise<DraftedCandidate[]>;
+  /**
+   * Optional apparatus void (e.g. a pre-registered rule that a generation whose comparison arm could not be measured is
+   * a rig fault, not a verdict). Called once per generation after every kept candidate's dev arm is scored and gated,
+   * before the guard. A non-empty reason voids the generation: nobody is promoted, the champion is not recorded as
+   * retained, the plateau streak does not move, gens/gen-N/record.json carries `void` (the reason), each measured
+   * candidate's memory verdict is "void: <reason>", and the loop goes on to the next generation. Absent, null or "" =
+   * the generation exactly as before.
+   */
+  voidGeneration?(context: VoidGenerationContext): string | null | Promise<string | null>;
 }
+
+/** What a pack decides a generation's void from (Pack.voidGeneration). */
+export interface VoidGenerationContext {
+  generation: number;
+  runDir: string;
+  /** the generation's candidate ids (screened-out ones included) */
+  candidates: string[];
+}
+
+/** This core honours Pack.voidGeneration (a pack may test it with `import * as`; an older core has no such export). */
+export const VOID_GENERATION_HOOK = true;
 
 export interface DraftedCandidate {
   label: string;

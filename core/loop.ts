@@ -143,7 +143,12 @@ const valid = (runs: RunScore[]) => runs.filter((r) => r.valid);
  * reps per scenario), else split length x reps. */
 export const expectedRuns = (exam: Context["pack"]["exam"], split: Split): number =>
   exam.expected?.[split] ?? exam[split].length * exam.reps;
-const complete = (ctx: Context, runs: RunScore[], split: Split) => valid(runs).length >= 0.9 * expectedRuns(ctx.pack.exam, split);
+/** The share of an arm's expected runs that must be valid for the arm to count (gen 0's seed arms, a candidate's dev arm). */
+export const ARM_COMPLETE_FRAC = 0.9;
+/** The arm bar: at least ARM_COMPLETE_FRAC of `split`'s expected runs are valid (exported so a pack applies the same bar). */
+export const armComplete = (exam: Context["pack"]["exam"], runs: RunScore[], split: Split): boolean =>
+  valid(runs).length >= ARM_COMPLETE_FRAC * expectedRuns(exam, split);
+const complete = (ctx: Context, runs: RunScore[], split: Split) => armComplete(ctx.pack.exam, runs, split);
 
 export async function startLineage(ctx: Context): Promise<State> {
   const existing = await loadState(ctx);
@@ -269,6 +274,8 @@ export interface GenerationRecord {
   guard: { candidate: string; guard: number; incumbent: number; passed: boolean } | null;
   winner: string | null;
   at: string;
+  /** Pack.voidGeneration's reason: the generation is void (no promotion, champion not retained, streak unchanged). */
+  void?: string;
 }
 
 async function reevaluate(ctx: Context, state: State): Promise<void> {
@@ -463,6 +470,11 @@ async function evaluateGeneration(
         `; ${gate.passed ? "PASS" : `fail (${gate.reasons.join("; ")})`}`,
     );
   }
+  // Pack.voidGeneration: an apparatus void is no verdict (absent hook, null or "": exactly as before)
+  const voided = ctx.pack.voidGeneration
+    ? (await ctx.pack.voidGeneration({ generation: n, runDir: ctx.runDir, candidates: candidates.map((c) => c.id) })) || null
+    : null;
+  if (voided) return voidGeneration(ctx, state, n, recordPath, champion, candidates, record, voided);
   const passing = record.candidates
     .filter((c) => c.passed && c.compare)
     .sort((a, b) => (b.compare?.objective.delta ?? 0) - (a.compare?.objective.delta ?? 0));
@@ -518,6 +530,46 @@ async function evaluateGeneration(
       : { side: "student", actor: "hegemon", kind: "champion-retained", subject: champion.id, summary: `gen ${n} champion ${champion.id} retained (streak ${state.streak})`, generation: n },
   ]);
   ctx.log(`gen ${n} done: ${winner ? `PROMOTED ${winner.id}` : `champion retained (streak ${state.streak})`}`);
+  return record;
+}
+
+/** A void generation (Pack.voidGeneration): no promotion, no "champion retained", the streak unchanged, state.gen = n. */
+async function voidGeneration(
+  ctx: Context,
+  state: State,
+  n: number,
+  recordPath: string,
+  champion: State["champion"],
+  candidates: Drafted[],
+  record: GenerationRecord,
+  reason: string,
+): Promise<GenerationRecord> {
+  for (const rc of record.candidates) {
+    if (!rc.compare) continue;
+    const c = candidates.find((x) => x.id === rc.id) as Drafted;
+    state.memory.push({
+      gen: n,
+      id: c.id,
+      label: c.label,
+      rationale: c.rationale,
+      delta: rc.compare.objective.delta,
+      ci: rc.compare.objective.ci90,
+      categories: Object.fromEntries(Object.entries(rc.compare.categories).map(([k, v]) => [k, v.delta])),
+      scoreDelta: rc.compare.score.delta,
+      ...(rc.compare.parts ? { parts: Object.fromEntries(Object.entries(rc.compare.parts).map(([k, v]) => [k, v.delta])) } : {}),
+      verdict: `void: ${reason}`,
+    });
+  }
+  record.void = reason;
+  record.winner = null;
+  record.at = new Date().toISOString();
+  state.gen = n;
+  await writeJson(recordPath, record);
+  await saveState(ctx, state);
+  await tryAppendLedgerEvents(ctx.runDir, [
+    { side: "student", actor: "hegemon", kind: "note", subject: `gen-${n}`, summary: `gen ${n} void (champion ${champion.id} not retained, streak ${state.streak} unchanged): ${reason}`.slice(0, 600), generation: n },
+  ]);
+  ctx.log(`gen ${n} done: VOID (${reason}); no promotion, champion not retained, streak ${state.streak} unchanged`);
   return record;
 }
 
