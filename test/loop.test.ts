@@ -130,6 +130,45 @@ describe("the loop", () => {
     expect(seen).toContain("final:heldout");
   });
 
+  it("Pack.voidGeneration: a void generation promotes nobody, is not 'retained', leaves the streak alone, and the loop goes on", async () => {
+    const { pack, runDir, ctx, model } = await setup(true);
+    const seen: { generation: number; runDir: string; candidates: string[] }[] = [];
+    pack.voidGeneration = (c) => {
+      seen.push(c);
+      return c.generation === 1 ? "the comparison arm was short (rig fault)" : null;
+    };
+    const state = await startLineage(ctx);
+    const record = await runGeneration(ctx, state, { count: 2, model });
+    expect(seen).toEqual([{ generation: 1, runDir, candidates: record.candidates.map((c) => c.id) }]);
+    expect(record.void).toBe("the comparison arm was short (rig fault)");
+    expect(record.winner).toBeNull();
+    expect(record.guard).toBeNull();                                        // no guard arm for a void generation
+    expect(pack.calls.some((c) => c.split === "guard" && c.tag.startsWith("g1-"))).toBe(false);
+    expect(record.candidates[0].passed).toBe(true);                         // the gate's own outcome stays recorded
+    const after = (await loadState(ctx))!;
+    expect(after.gen).toBe(1);
+    expect(after.streak).toBe(0);
+    expect(after.champion.id).toBe(state.champion.id);
+    expect(after.memory.map((m) => m.verdict)).toEqual(["void: the comparison arm was short (rig fault)", "void: the comparison arm was short (rig fault)"]);
+    const led = await readLedger(runDir);
+    expect(led.some((e) => e.kind === "champion-retained" || e.kind === "champion-promoted")).toBe(false);
+    expect(led.some((e) => e.kind === "note" && /gen 1 void/.test(e.summary))).toBe(true);
+    // the next generation runs as usual (null: no void)
+    const r2 = await runGeneration(ctx, after, { count: 2, model });
+    expect(r2.void).toBeUndefined();
+    expect(r2.gen).toBe(2);
+  });
+
+  it("Pack.voidGeneration absent or null: the record and the streak exactly as before", async () => {
+    const { pack, ctx, model } = await setup(true);
+    pack.gate = () => ["assisted success fell"];
+    pack.voidGeneration = () => null;
+    const state = await startLineage(ctx);
+    const record = await runGeneration(ctx, state, { count: 2, model });
+    expect("void" in record).toBe(false);
+    expect((await loadState(ctx))!.streak).toBe(1);
+  });
+
   it("a pack gate reason fails selection", async () => {
     const { pack, ctx, model } = await setup(true);
     pack.gate = () => ["assisted success fell"];
