@@ -23,5 +23,5 @@
   "guard": 60
  },
  "heldout_cells": "/home/crijock/exowatt/_work/arch-bench/runs/rec-hegemon/vault/heldout_cells.json",
- "heldout_rule": "PENDING (agent in charge)"
+ "heldout_rule": "Sealed outside the pack (runs/rec-hegemon/vault/README.md, written 2026-11-24 16:52Z before the first screening row): every P4a cell on NEW train-pool seeds 940124-940139 x the 21 conditions that Jane + Jev (L2 on, no agent, this harness) failed in the screening run, family = reccand.family_of(robot_reason); invalid rows rerun once, else left out; more than 120 failures -> family-stratified sample of 120 with random.Random(20261124). The list's sha256 is written into each lineage's ADOPTION-RULE.md before gen 0. Read only by final."
 }

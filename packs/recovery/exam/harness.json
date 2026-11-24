@@ -1,7 +1,7 @@
 {
  "main": "e0a4633",
- "poc": "PENDING",
- "fix_ref": "PENDING",
+ "poc": "68dec8b",
+ "fix_ref": "68dec8b",
  "l2": "on",
  "library": "learning.novel.library.r1"
 }
