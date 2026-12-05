@@ -17,8 +17,8 @@
 
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { type Candidate, candidateId, draftCandidates, type DraftAttempt, type ModelRequest } from "./drafter.ts";
 import { assertDomainFiles, assertNoHeldout, examDigest, examLeaks, loadDomainFiles } from "./fairness.ts";
 import { tryAppendLedgerEvents } from "./ledger.ts";
@@ -296,7 +296,12 @@ export async function runGeneration(ctx: Context, state: State, options: Generat
   const n = state.gen + 1;
   const gdir = join(ctx.runDir, "gens", `gen-${n}`);
   const recordPath = join(gdir, "record.json");
-  if (existsSync(recordPath)) return JSON.parse(await readFile(recordPath, "utf8")) as GenerationRecord;
+  if (existsSync(recordPath)) {
+    throw new Error(
+      `inconsistent generation state: ${recordPath} already exists while state.json is still at gen ${state.gen} ` +
+        `(likely crash between record.json and state.json writes); refusing to re-run, advance, or release final until reconciled`,
+    );
+  }
   const champion = state.champion;
   const resumed = await resumeDrafted(ctx, gdir);
   if (resumed) return evaluateGeneration(ctx, state, options, n, gdir, recordPath, champion, resumed);
@@ -608,11 +613,478 @@ function barMet(runs: RunScore[], bar: number, rule?: Context["rule"]): boolean 
 
 export interface FinalResult {
   rule: { path: string; sha256: string; registeredAt: string };
-  arms: Record<string, { score: number; objective: number; categories: Record<string, number>; runs: string[]; parts?: Record<string, number> }>;
+  arms: Record<string, { score: number; objective: number | null; categories: Record<string, number>; runs: string[]; parts?: Record<string, number | null>; incomplete?: Record<string, { label: string; validPairedCells: number; expectedCells: number; partialMean: number | null }> }>;
   criteria: Record<string, { pass: boolean; detail: string }>;
   adopt: boolean;
+  /** R2-AS2 §2: true when a mandatory final ran with zero promotions (champion === seed); adoption is always false. */
+  noPromotedChange?: boolean;
+  /** R2-AS2-A1-void: true when g1 ended in a registered apparatus-only selection void verified by a 2-reviewer receipt. */
+  selectionNotTested?: boolean;
+  /** R2-AS2-A1-void: SHA-256 of the verified RUN/VOID-FINAL-DISPOSITION.json receipt. */
+  voidDispositionSha256?: string;
+  /** R2-AS2 §2 / R2-AS2-A1-void: explicit human-readable label when noPromotedChange is true. */
+  label?: string;
+  /** R2-AS2 §2 / Fable #5: registered replicate-spread report form for two sealed reads of the same baseline library. */
+  replicateReport?: {
+    champHeldoutObjective: number | null;
+    seedHeldoutObjective: number | null;
+    replicateSpread: number | null;
+    headlineLevel: number | null;
+    heldoutCriteriaQuoted: false;
+  };
+  /** R2-AS4-A1: present when a strict held-out part (e.g. sealed dynamics 3x16=48) has missing/invalid paired rows. */
+  heldoutIncomplete?: Record<string, { label: string; validPairedCells: number; expectedCells: number; candPartialMean: number | null; seedPartialMean: number | null; reasons: string[] }>;
   /** Only with rule.parts: the dev and held-out comparisons behind the criteria (each part's delta and lower bound). */
   comparisons?: { dev: Comparison; heldout: Comparison };
+}
+
+/** R2-AS2-A1-void: frozen whitelist of registered apparatus-only selection void reason codes (never freeform substring matching). */
+export const REGISTERED_APPARATUS_VOID_REASONS = Object.freeze([
+  "d95_night_gate",
+  "d113_repeat_gate",
+  "p14_apparatus_void",
+  "selection_apparatus_void",
+] as const);
+
+export type RegisteredApparatusVoidReason = (typeof REGISTERED_APPARATUS_VOID_REASONS)[number];
+
+export const VOID_FINAL_LABEL = "selection not tested — apparatus void; no promoted change; baseline reference only; NOT ADOPTED";
+
+/**
+ * R2-AS2 §1-2: persisted terminal-lineage contract marker (RUN/TERMINAL-FINAL).
+ * Absent on L1-L13 (zero impact on historical lineages). When present, enforces
+ * that finalPass runs ONLY after the pre-registered required_gen (default 1) has
+ * a committed, schema-valid record.json consistent with state.json (gen, winner/champion,
+ * promotions) and examDigest, or (when record.void is set) a cryptographically valid
+ * 2-reviewer RUN/VOID-FINAL-DISPOSITION.json receipt per R2-AS2-A1-void.
+ */
+interface TerminalFinalMarker {
+  lineage?: number;
+  terminal_final_always?: boolean;
+  required_gen?: number;
+  exam_digest?: string;
+}
+
+interface VoidFinalDisposition {
+  lineage: number;
+  gen: number;
+  void_reason_code: string;
+  record_sha256: string;
+  rule_sha256: string;
+  seed_id: string;
+  final_student_sha256: string;
+  disposition: string;
+  reviewers: string[];
+}
+
+export const DEFAULT_COUNCIL_ATTESTATIONS_PATH = "/data/jane-hegemon/council/votes.jsonl";
+export const VOID_DISPOSITION_MOTION = "R2-AS2-A1-void-disposition";
+export const COUNCIL_REVIEWER_ROSTER = new Set<string>(["fable", "astra", "neon"]);
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+function sha256Hex(content: Buffer | string): string {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+async function listLibraryFiles(dir: string): Promise<string[]> {
+  const out: string[] = [];
+  async function walk(cur: string): Promise<void> {
+    const entries = await readdir(cur, { withFileTypes: true });
+    for (const ent of entries) {
+      if (ent.name === "__pycache__") continue;
+      const full = join(cur, ent.name);
+      if (ent.isDirectory()) {
+        await walk(full);
+      } else if (ent.isFile()) {
+        out.push(full);
+      }
+    }
+  }
+  await walk(dir);
+  return out;
+}
+
+/** Deterministic full SHA-256 over a kept library directory (matching Gate 6/7 `dir_sha256`). */
+export async function hashLibraryDirSha256(dir: string): Promise<string> {
+  if (!existsSync(dir)) {
+    throw new Error(`library artifact dir does not exist: ${dir}`);
+  }
+  const st = await stat(dir);
+  if (!st.isDirectory()) {
+    throw new Error(`library artifact dir is not a directory: ${dir}`);
+  }
+  const files = await listLibraryFiles(dir);
+  if (files.length === 0) {
+    throw new Error(`library artifact dir is empty: ${dir}`);
+  }
+  const relEntries = files
+    .map((p) => ({ full: p, rel: relative(dir, p).split(sep).join("/") }))
+    .sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+  const hash = createHash("sha256");
+  for (const { full, rel } of relEntries) {
+    hash.update(Buffer.from(rel, "utf8"));
+    hash.update(Buffer.from([0]));
+    hash.update(await readFile(full));
+    hash.update(Buffer.from([0]));
+  }
+  return hash.digest("hex");
+}
+
+async function readNightVoidedIndices(roundDir: string): Promise<Set<number>> {
+  const p = join(roundDir, "night-void.json");
+  if (!existsSync(p)) return new Set();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await readFile(p, "utf8"));
+  } catch (error) {
+    throw new Error(`unreadable ${p}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const out = new Set<number>();
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const nights = (parsed as Record<string, unknown>).nights;
+    if (nights && typeof nights === "object" && !Array.isArray(nights)) {
+      for (const k of Object.keys(nights as Record<string, unknown>)) {
+        const idx = Number.parseInt(k, 10);
+        if (!Number.isNaN(idx)) out.add(idx);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Resolve the canonical ordered `[[night_idx, dir_sha256], ...]` kept post-night deployed
+ * library artifact set from `RUN/rounds/<candId>/round.json` (`library_outs`, fallback `[library_out]`),
+ * excluding any D95-voided nights in `night-void.json`. Fails closed if missing or empty.
+ */
+export async function resolveKeptLibraryArtifacts(runDir: string, candId: string): Promise<[number, string][]> {
+  const roundDir = join(runDir, "rounds", candId);
+  const roundJsonPath = join(roundDir, "round.json");
+  if (!existsSync(roundJsonPath)) {
+    throw new Error(`missing ${roundJsonPath} for candidate "${candId}"`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await readFile(roundJsonPath, "utf8"));
+  } catch (error) {
+    throw new Error(`unreadable ${roundJsonPath}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`invalid ${roundJsonPath}: expected JSON object`);
+  }
+  const rj = parsed as Record<string, unknown>;
+  let rawOuts: unknown[] = [];
+  if (Array.isArray(rj.library_outs) && rj.library_outs.length > 0) {
+    rawOuts = rj.library_outs;
+  } else if (typeof rj.library_out === "string" && rj.library_out.trim()) {
+    rawOuts = [rj.library_out];
+  }
+  if (rawOuts.length === 0) {
+    throw new Error(`${roundJsonPath}: missing or empty library_outs / library_out for candidate "${candId}"`);
+  }
+  const voided = await readNightVoidedIndices(roundDir);
+  const kept: [number, string][] = [];
+  for (let k = 0; k < rawOuts.length; k++) {
+    if (voided.has(k)) continue;
+    const rawPath = rawOuts[k];
+    if (typeof rawPath !== "string" || !rawPath.trim()) {
+      throw new Error(`${roundJsonPath}: kept night ${k} has empty library path for "${candId}"`);
+    }
+    const libDir = isAbsolute(rawPath) ? rawPath : join(runDir, rawPath);
+    kept.push([k, await hashLibraryDirSha256(libDir)]);
+  }
+  if (kept.length === 0) {
+    throw new Error(`${roundJsonPath}: all nights voided (D95) for candidate "${candId}"; no kept artifact set`);
+  }
+  return kept;
+}
+
+/**
+ * Canonical SHA-256 of the actual kept post-night deployed library artifact set
+ * (`JSON.stringify([[night_idx, dir_sha256], ...])`, matching Gate 6/7 `artifact_set_sha256`).
+ */
+export async function computeFinalStudentSha256(runDir: string, candId: string): Promise<string> {
+  const kept = await resolveKeptLibraryArtifacts(runDir, candId);
+  return sha256Hex(JSON.stringify(kept));
+}
+
+function resolveAttestationsPath(overridePath?: string): string {
+  const fromOverride = typeof overridePath === "string" ? overridePath.trim() : "";
+  if (fromOverride) return fromOverride;
+  const fromEnv = (process.env.JH_COUNCIL_ATTESTATIONS ?? "").trim();
+  if (fromEnv) return fromEnv;
+  return DEFAULT_COUNCIL_ATTESTATIONS_PATH;
+}
+
+async function verifyCouncilAttestations(params: {
+  attestationsPath: string;
+  receiptSha256: string;
+  expectedReviewers: Set<string>;
+  dispPath: string;
+}): Promise<string[]> {
+  const { attestationsPath, receiptSha256, expectedReviewers, dispPath } = params;
+  if (!existsSync(attestationsPath)) {
+    throw new Error(
+      `terminal final quarantined: council attestations ledger ${attestationsPath} is missing ` +
+        `(cannot verify independent 2-reviewer attestations for ${dispPath})`,
+    );
+  }
+  const text = await readFile(attestationsPath, "utf8");
+  const wantSha = receiptSha256.toLowerCase();
+  if (!SHA256_HEX_RE.test(wantSha)) {
+    throw new Error(`terminal final quarantined: invalid expected receipt_sha256 ${JSON.stringify(receiptSha256)}`);
+  }
+  const latestByMember = new Map<string, Record<string, unknown>>();
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let obj: unknown;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) continue;
+    const rec = obj as Record<string, unknown>;
+    const motion = typeof rec.motion === "string" ? rec.motion.trim() : "";
+    if (motion !== VOID_DISPOSITION_MOTION && motion !== "R2-AS2-A1-void") continue;
+    if (typeof rec.member !== "string") continue;
+    const member = rec.member.trim().toLowerCase();
+    if (!COUNCIL_REVIEWER_ROSTER.has(member)) continue;
+    const explicitSha = rec.receipt_sha256;
+    if (typeof explicitSha !== "string" || !SHA256_HEX_RE.test(explicitSha) || explicitSha !== wantSha) continue;
+    latestByMember.set(member, rec);
+  }
+  const allowed = new Set([...expectedReviewers].filter((m) => COUNCIL_REVIEWER_ROSTER.has(m)));
+  const attested = new Set<string>();
+  for (const [member, rec] of latestByMember.entries()) {
+    const vote = typeof rec.vote === "string" ? rec.vote.trim().toLowerCase() : "";
+    if (vote === "yes" && allowed.has(member) && COUNCIL_REVIEWER_ROSTER.has(member)) {
+      attested.add(member);
+    }
+  }
+  if (attested.size < 2) {
+    throw new Error(
+      `terminal final quarantined: ${dispPath} (sha256=${wantSha}) requires >= 2 distinct fixed-roster council ` +
+        `reviewers (${JSON.stringify([...COUNCIL_REVIEWER_ROSTER].sort())}) attesting vote=="yes" with explicit ` +
+        `receipt_sha256 in ${attestationsPath} ` +
+        `(matched ${attested.size}: ${JSON.stringify([...attested].sort())}; expected subset of ${JSON.stringify([...allowed].sort())})`,
+    );
+  }
+  return [...attested].sort();
+}
+
+async function readTerminalFinalMarker(runDir: string): Promise<TerminalFinalMarker | null> {
+  const markerPath = join(runDir, "TERMINAL-FINAL");
+  if (!existsSync(markerPath)) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await readFile(markerPath, "utf8"));
+  } catch (error) {
+    throw new Error(`unreadable ${markerPath}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`invalid ${markerPath}: expected JSON object`);
+  }
+  return parsed as TerminalFinalMarker;
+}
+
+/**
+ * R2-AS2-A1-void: strictly verify RUN/VOID-FINAL-DISPOSITION.json before unsealing
+ * a baseline-reference final on a void g1. Returns the SHA-256 of the verified receipt,
+ * or throws (quarantine before unseal) on ANY missing/mismatched/tampered field.
+ */
+async function verifyVoidFinalDisposition(params: {
+  runDir: string;
+  lineage: number | undefined;
+  requiredGen: number;
+  recordBytes: Buffer;
+  ruleBytes: Buffer;
+  state: State;
+  attestationsPath?: string;
+}): Promise<{ sha256: string; receipt: VoidFinalDisposition }> {
+  const { runDir, lineage, requiredGen, recordBytes, ruleBytes, state } = params;
+  const dispPath = join(runDir, "VOID-FINAL-DISPOSITION.json");
+  if (!existsSync(dispPath)) {
+    throw new Error(
+      `terminal final quarantined: gens/gen-${requiredGen}/record.json is void and ${dispPath} is missing ` +
+        "(R2-AS2-A1-void requires an immutable 2-reviewer pre-unseal disposition receipt; refusing unseal)",
+    );
+  }
+  const rawBytes = await readFile(dispPath);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawBytes.toString("utf8"));
+  } catch (error) {
+    throw new Error(`terminal final quarantined: unreadable ${dispPath}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`terminal final quarantined: invalid ${dispPath}: expected JSON object`);
+  }
+  const d = parsed as Record<string, unknown>;
+  if (Object.prototype.hasOwnProperty.call(d, "attestations_path")) {
+    throw new Error(
+      `terminal final quarantined: ${dispPath} MUST NOT contain "attestations_path" ` +
+        "(a receipt file must never choose its own authority source)",
+    );
+  }
+  if (typeof d.lineage !== "number" || !Number.isInteger(d.lineage) || (lineage !== undefined && d.lineage !== lineage)) {
+    throw new Error(`terminal final quarantined: ${dispPath} lineage=${JSON.stringify(d.lineage)} != expected ${JSON.stringify(lineage)}`);
+  }
+  if (d.gen !== requiredGen) {
+    throw new Error(`terminal final quarantined: ${dispPath} gen=${JSON.stringify(d.gen)} != expected ${requiredGen}`);
+  }
+  if (d.disposition !== "baseline_reference_final") {
+    throw new Error(`terminal final quarantined: ${dispPath} disposition=${JSON.stringify(d.disposition)} != "baseline_reference_final"`);
+  }
+  if (
+    typeof d.void_reason_code !== "string" ||
+    !(REGISTERED_APPARATUS_VOID_REASONS as readonly string[]).includes(d.void_reason_code)
+  ) {
+    throw new Error(
+      `terminal final quarantined: ${dispPath} void_reason_code=${JSON.stringify(d.void_reason_code)} is not in ` +
+        `REGISTERED_APPARATUS_VOID_REASONS (${REGISTERED_APPARATUS_VOID_REASONS.join(", ")})`,
+    );
+  }
+  if (!Array.isArray(d.reviewers)) {
+    throw new Error(
+      `terminal final quarantined: ${dispPath} reviewers must be an array of >= 2 distinct fixed-roster council reviewers`,
+    );
+  }
+  const cleanReviewers = new Set<string>();
+  for (const r of d.reviewers) {
+    if (typeof r !== "string" || !r.trim()) {
+      throw new Error(`terminal final quarantined: ${dispPath} contains invalid reviewer entry ${JSON.stringify(r)}`);
+    }
+    const rl = r.trim().toLowerCase();
+    if (!COUNCIL_REVIEWER_ROSTER.has(rl)) {
+      throw new Error(
+        `terminal final quarantined: ${dispPath} reviewer ${JSON.stringify(r)} is not in fixed council roster ` +
+          `${JSON.stringify([...COUNCIL_REVIEWER_ROSTER].sort())}`,
+      );
+    }
+    cleanReviewers.add(rl);
+  }
+  if (cleanReviewers.size < 2) {
+    throw new Error(
+      `terminal final quarantined: ${dispPath} requires >= 2 distinct fixed-roster council reviewers, got ${JSON.stringify(d.reviewers)}`,
+    );
+  }
+  const wantRecordSha = sha256Hex(recordBytes);
+  if (typeof d.record_sha256 !== "string" || d.record_sha256.toLowerCase() !== wantRecordSha) {
+    throw new Error(`terminal final quarantined: ${dispPath} record_sha256 mismatch (got ${JSON.stringify(d.record_sha256)}, actual ${wantRecordSha})`);
+  }
+  const wantRuleSha = sha256Hex(ruleBytes);
+  if (typeof d.rule_sha256 !== "string" || d.rule_sha256.toLowerCase() !== wantRuleSha) {
+    throw new Error(`terminal final quarantined: ${dispPath} rule_sha256 mismatch (got ${JSON.stringify(d.rule_sha256)}, actual ${wantRuleSha})`);
+  }
+  if (typeof d.seed_id !== "string" || !d.seed_id.trim() || d.seed_id !== state.seed.id || d.seed_id !== state.champion.id) {
+    throw new Error(
+      `terminal final quarantined: ${dispPath} seed_id=${JSON.stringify(d.seed_id)} must match both state.seed.id ` +
+        `("${state.seed.id}") and state.champion.id ("${state.champion.id}")`,
+    );
+  }
+  let wantStudentSha: string;
+  try {
+    wantStudentSha = await computeFinalStudentSha256(runDir, state.seed.id);
+  } catch (error) {
+    throw new Error(
+      `terminal final quarantined: failed to resolve kept library artifact set for seed "${state.seed.id}": ` +
+        `${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (typeof d.final_student_sha256 !== "string" || d.final_student_sha256.toLowerCase() !== wantStudentSha) {
+    throw new Error(
+      `terminal final quarantined: ${dispPath} final_student_sha256 mismatch ` +
+        `(got ${JSON.stringify(d.final_student_sha256)}, actual ${wantStudentSha})`,
+    );
+  }
+  const receiptSha = sha256Hex(rawBytes);
+  const attestationsPath = resolveAttestationsPath(params.attestationsPath);
+  await verifyCouncilAttestations({
+    attestationsPath,
+    receiptSha256: receiptSha,
+    expectedReviewers: cleanReviewers,
+    dispPath,
+  });
+  return { sha256: receiptSha, receipt: d as unknown as VoidFinalDisposition };
+}
+
+/** R2-AS4-A1: check exact paired completeness for each strict held-out part (e.g. dyn_known 3x16=48). */
+function checkStrictHeldoutParts(
+  strictParts: Record<string, Record<string, number>> | undefined,
+  champHeldRaw: RunScore[],
+  seedHeldRaw: RunScore[],
+): Record<string, { label: string; validPairedCells: number; expectedCells: number; candPartialMean: number | null; seedPartialMean: number | null; reasons: string[] }> | undefined {
+  if (!strictParts || Object.keys(strictParts).length === 0) return undefined;
+  const out: Record<string, { label: string; validPairedCells: number; expectedCells: number; candPartialMean: number | null; seedPartialMean: number | null; reasons: string[] }> = {};
+  for (const [partName, expected] of Object.entries(strictParts)) {
+    const expectedCells = Object.values(expected).reduce((s, n) => s + n, 0);
+    const reasons: string[] = [];
+    const indexArm = (rows: RunScore[], who: string) => {
+      const m = new Map<string, number>();
+      const seen = new Set<string>();
+      for (const r of rows) {
+        if (r.part !== partName) continue;
+        if (!(r.scenarioId in expected)) {
+          reasons.push(`${who}: unexpected scenarioId ${r.scenarioId}`);
+          continue;
+        }
+        const expectedReps = expected[r.scenarioId];
+        if (!Number.isInteger(r.rep) || r.rep < 0 || r.rep >= expectedReps) {
+          reasons.push(`${who}: unexpected/out-of-range rep ${r.rep} for ${r.scenarioId} (expected 0..${expectedReps - 1})`);
+          continue;
+        }
+        const k = `${r.scenarioId}#${r.rep}`;
+        if (seen.has(k)) {
+          reasons.push(`${who}: duplicate row ${k}`);
+          continue;
+        }
+        seen.add(k);
+        if (!r.valid) {
+          reasons.push(`${who}: invalid row ${k}`);
+          continue;
+        }
+        if (typeof r.score !== "number" || !Number.isFinite(r.score) || r.score < 0 || r.score > 1) {
+          reasons.push(`${who}: non-finite or unlawful score ${String(r.score)} on ${k}`);
+          continue;
+        }
+        m.set(k, r.score);
+      }
+      for (const [sid, reps] of Object.entries(expected)) {
+        for (let rep = 0; rep < reps; rep += 1) {
+          const k = `${sid}#${rep}`;
+          if (!seen.has(k)) reasons.push(`${who}: missing row ${k}`);
+        }
+      }
+      return m;
+    };
+    const cm = indexArm(champHeldRaw, "candidate");
+    const sm = indexArm(seedHeldRaw, "seed");
+    const cVals: number[] = [];
+    const sVals: number[] = [];
+    for (const [sid, reps] of Object.entries(expected)) {
+      for (let rep = 0; rep < reps; rep += 1) {
+        const k = `${sid}#${rep}`;
+        if (cm.has(k) && sm.has(k)) {
+          cVals.push(cm.get(k) as number);
+          sVals.push(sm.get(k) as number);
+        }
+      }
+    }
+    const validPairedCells = cVals.length;
+    if (reasons.length > 0 || validPairedCells !== expectedCells) {
+      out[partName] = {
+        label: `incomplete (${validPairedCells} of ${expectedCells} paired cells)`,
+        validPairedCells,
+        expectedCells,
+        candPartialMean: cVals.length ? cVals.reduce((a, b) => a + b, 0) / cVals.length : null,
+        seedPartialMean: sVals.length ? sVals.reduce((a, b) => a + b, 0) / sVals.length : null,
+        reasons,
+      };
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 /**
@@ -622,15 +1094,122 @@ export interface FinalResult {
  * seed's gen-0 runs; guard >= seed guard - adoptGuardTol; held-out score >=
  * the seed's; no held-out category below the seed's by more than dropTol.
  */
-export async function finalPass(ctx: Context, adoptGuardTol?: number): Promise<FinalResult> {
+export async function finalPass(
+  ctx: Context,
+  adoptGuardTol?: number,
+  options?: { councilAttestationsPath?: string },
+): Promise<FinalResult> {
   const state = await loadState(ctx);
   if (!state) throw new Error("no lineage in this run dir");
+  const nextRecordPath = join(ctx.runDir, "gens", `gen-${state.gen + 1}`, "record.json");
+  if (existsSync(nextRecordPath)) {
+    throw new Error(
+      `inconsistent generation state: ${nextRecordPath} exists while state.json is still at gen ${state.gen} ` +
+        `(likely crash between record.json and state.json writes); refusing to unseal final for a possibly stale champion`,
+    );
+  }
   const finalPath = join(ctx.runDir, "final.json");
   if (existsSync(finalPath)) throw new Error(`held-out was already touched for this lineage (${finalPath}); it is touched once`);
   const rulePath = join(ctx.runDir, "ADOPTION-RULE.md");
   if (!existsSync(rulePath)) throw new Error("final needs ADOPTION-RULE.md (pre-registered) in the run dir before it starts");
-  const ruleText = await readFile(rulePath, "utf8");
+  const ruleBytes = await readFile(rulePath);
+  const ruleText = ruleBytes.toString("utf8");
   const registeredAt = (await stat(rulePath)).mtime.toISOString();
+
+  let voidDispositionSha256: string | undefined;
+  const terminalMarker = await readTerminalFinalMarker(ctx.runDir);
+  if (terminalMarker && terminalMarker.terminal_final_always !== false) {
+    if (typeof state.seed?.id !== "string" || !state.seed.id.trim()) {
+      throw new Error("terminal final refused: state.seed.id is missing or empty");
+    }
+    if (typeof state.champion?.id !== "string" || !state.champion.id.trim()) {
+      throw new Error("terminal final refused: state.champion.id is missing or empty");
+    }
+    if (
+      typeof terminalMarker.exam_digest === "string" &&
+      terminalMarker.exam_digest.trim() &&
+      state.examDigest &&
+      terminalMarker.exam_digest !== state.examDigest
+    ) {
+      throw new Error(
+        `terminal final marker mismatch: TERMINAL-FINAL exam_digest "${terminalMarker.exam_digest}" != state.examDigest "${state.examDigest}"`,
+      );
+    }
+    const requiredGen = typeof terminalMarker.required_gen === "number" ? terminalMarker.required_gen : 1;
+    if (state.gen !== requiredGen) {
+      throw new Error(
+        `terminal final requires committed gen ${requiredGen} (state.json is at gen ${state.gen}); ` +
+          "refusing to unseal final before the registered generation completes",
+      );
+    }
+    const reqRecordPath = join(ctx.runDir, "gens", `gen-${requiredGen}`, "record.json");
+    if (!existsSync(reqRecordPath)) {
+      throw new Error(
+        `terminal final requires committed ${reqRecordPath}, which is missing; refusing to unseal final`,
+      );
+    }
+    const recordBytes = await readFile(reqRecordPath);
+    let recRaw: unknown;
+    try {
+      recRaw = JSON.parse(recordBytes.toString("utf8"));
+    } catch (error) {
+      throw new Error(`terminal final refused: unreadable ${reqRecordPath}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!recRaw || typeof recRaw !== "object" || Array.isArray(recRaw)) {
+      throw new Error(`terminal final refused: invalid ${reqRecordPath}: expected JSON object`);
+    }
+    const recObj = recRaw as Record<string, unknown>;
+    if (recObj.gen !== requiredGen) {
+      throw new Error(`terminal final record mismatch: ${reqRecordPath} has gen=${JSON.stringify(recObj.gen)}, expected ${requiredGen}`);
+    }
+    if (!Object.prototype.hasOwnProperty.call(recObj, "winner")) {
+      throw new Error(
+        `terminal final schema error: ${reqRecordPath} is missing explicit own property "winner" (must be null or non-empty string)`,
+      );
+    }
+    const winnerVal = recObj.winner;
+    if (winnerVal !== null && (typeof winnerVal !== "string" || !winnerVal.trim())) {
+      throw new Error(
+        `terminal final schema error: ${reqRecordPath} has invalid winner=${JSON.stringify(winnerVal)} (must be null or non-empty string)`,
+      );
+    }
+    const rec = recRaw as GenerationRecord;
+    if (rec.void) {
+      if (rec.winner !== null) {
+        throw new Error(
+          `terminal final quarantined: ${reqRecordPath} is void (${rec.void}) but has non-null winner=${JSON.stringify(rec.winner)}`,
+        );
+      }
+      if (state.promotions.length !== 0 || state.champion.id !== state.seed.id) {
+        throw new Error(
+          `terminal final quarantined: ${reqRecordPath} is void (${rec.void}), but state.json has champion "${state.champion.id}" ` +
+            `(seed "${state.seed.id}") and ${state.promotions.length} promotion(s)`,
+        );
+      }
+      const verified = await verifyVoidFinalDisposition({
+        runDir: ctx.runDir,
+        lineage: typeof terminalMarker.lineage === "number" ? terminalMarker.lineage : undefined,
+        requiredGen,
+        recordBytes,
+        ruleBytes,
+        state,
+        attestationsPath: options?.councilAttestationsPath,
+      });
+      voidDispositionSha256 = verified.sha256;
+    } else if (rec.winner) {
+      if (state.champion.id !== rec.winner || !state.promotions.some((p) => p.gen === requiredGen && p.id === rec.winner)) {
+        throw new Error(
+          `terminal final state mismatch: ${reqRecordPath} promoted "${rec.winner}", but state.json has champion "${state.champion.id}" ` +
+            `and promotions ${JSON.stringify(state.promotions)}; refusing to unseal final`,
+        );
+      }
+    } else if (state.champion.id !== state.seed.id || state.promotions.length !== 0) {
+      throw new Error(
+        `terminal final state mismatch: ${reqRecordPath} has winner=null, but state.json has champion "${state.champion.id}" ` +
+          `(seed "${state.seed.id}") and ${state.promotions.length} promotion(s); refusing to unseal final`,
+      );
+    }
+  }
   if (!state.finalStarted) {
     state.finalStarted = new Date().toISOString();
     await saveState(ctx, state);
@@ -638,22 +1217,58 @@ export async function finalPass(ctx: Context, adoptGuardTol?: number): Promise<F
   ctx.log(`final start: champion ${state.champion.id} on dev + guard + held-out, seed on held-out; the one held-out touch`);
   const champDev = valid(await evaluateArm(ctx, state.champion, "dev", "final-champ-dev", "final"));
   const champGuard = valid(await evaluateArm(ctx, state.champion, "guard", "final-champ-guard", "final"));
-  const champHeld = valid(await evaluateArm(ctx, state.champion, "heldout", "final-champ-heldout", "final"));
-  const seedHeld = valid(await evaluateArm(ctx, state.seed, "heldout", "final-seed-heldout", "final"));
+  const champHeldRaw = await evaluateArm(ctx, state.champion, "heldout", "final-champ-heldout", "final");
+  const seedHeldRaw = await evaluateArm(ctx, state.seed, "heldout", "final-seed-heldout", "final");
+  const champHeld = valid(champHeldRaw);
+  const seedHeld = valid(seedHeldRaw);
+  const heldoutIncomplete = checkStrictHeldoutParts(ctx.pack.exam.strictHeldoutParts, champHeldRaw, seedHeldRaw);
   const hasParts = Object.keys(ctx.rule.parts ?? {}).length > 0;
-  const arm = (runs: RunScore[]) => ({
-    score: scoreMean(runs),
-    objective: ruleObjective(runs, ctx.rule),
-    categories: categoryMeans(runs),
-    runs: runs.map((r) => r.runId),
-    ...(hasParts ? { parts: partObjectives(runs, ctx.rule) } : {}),
-  });
+  const arm = (runs: RunScore[], isHeldout = false, who: "cand" | "seed" = "cand") => {
+    const rawParts = hasParts ? partObjectives(runs, ctx.rule) : undefined;
+    if (isHeldout && heldoutIncomplete) {
+      const sanitizedParts: Record<string, number | null> | undefined = rawParts ? { ...rawParts } : undefined;
+      const incMeta: Record<string, { label: string; validPairedCells: number; expectedCells: number; partialMean: number | null }> = {};
+      for (const [pName, info] of Object.entries(heldoutIncomplete)) {
+        if (sanitizedParts && pName in sanitizedParts) sanitizedParts[pName] = null;
+        incMeta[pName] = {
+          label: info.label,
+          validPairedCells: info.validPairedCells,
+          expectedCells: info.expectedCells,
+          partialMean: who === "cand" ? info.candPartialMean : info.seedPartialMean,
+        };
+      }
+      return {
+        score: scoreMean(runs),
+        objective: null,
+        categories: categoryMeans(runs),
+        runs: runs.map((r) => r.runId),
+        ...(sanitizedParts ? { parts: sanitizedParts } : {}),
+        incomplete: incMeta,
+      };
+    }
+    return {
+      score: scoreMean(runs),
+      objective: ruleObjective(runs, ctx.rule),
+      categories: categoryMeans(runs),
+      runs: runs.map((r) => r.runId),
+      ...(rawParts ? { parts: rawParts } : {}),
+    };
+  };
   const dev = compare(champDev, state.seed.devRuns, ctx.rule);
   const seedGuard = scoreMean(state.seed.guardRuns);
   const tol = adoptGuardTol ?? ctx.rule.guardTol;
   const ch = categoryMeans(champHeld);
   const sh = categoryMeans(seedHeld);
   const dropTol = ctx.rule.dropTol ?? 0;
+  const incSummary = heldoutIncomplete
+    ? Object.entries(heldoutIncomplete)
+        .map(([p, info]) => {
+          const cv = info.candPartialMean !== null ? info.candPartialMean.toFixed(4) : "N/A";
+          const sv = info.seedPartialMean !== null ? info.seedPartialMean.toFixed(4) : "N/A";
+          return `${p}: ${info.label} (n-cell values cand ${cv} vs seed ${sv}; NOT K_D level)`;
+        })
+        .join("; ")
+    : "";
   // One statistic for gate and final: the same one-sided lower bound at rule.confidence the selection gate uses
   // (the dodo round-2 bug: a one-sided gate passed +0.01, a two-sided final CI90 read -0.021 on the same data).
   const criteria: FinalResult["criteria"] = {
@@ -662,13 +1277,15 @@ export async function finalPass(ctx: Context, adoptGuardTol?: number): Promise<F
       detail: `delta ${dev.objective.delta}, one-sided ${Math.round(ctx.rule.confidence * 100)}% lower ${dev.objective.lower} (CI90 ${dev.objective.ci90.join("..")})`,
     },
     guard: { pass: scoreMean(champGuard) >= seedGuard - tol, detail: `${scoreMean(champGuard).toFixed(4)} vs seed ${seedGuard.toFixed(4)} - ${tol}` },
-    heldout_score: hasParts
-      ? {
-          // with parts the held-out score is the same combined objective (Σ weight × part objective)
-          pass: ruleObjective(champHeld, ctx.rule) >= ruleObjective(seedHeld, ctx.rule),
-          detail: `objective ${ruleObjective(champHeld, ctx.rule).toFixed(4)}${partsNote(champHeld, ctx.rule)} vs seed ${ruleObjective(seedHeld, ctx.rule).toFixed(4)}${partsNote(seedHeld, ctx.rule)}`,
-        }
-      : { pass: scoreMean(champHeld) >= scoreMean(seedHeld), detail: `${scoreMean(champHeld).toFixed(4)} vs seed ${scoreMean(seedHeld).toFixed(4)}` },
+    heldout_score: heldoutIncomplete
+      ? { pass: false, detail: `OVERALL incomplete: ${incSummary}` }
+      : hasParts
+        ? {
+            // with parts the held-out score is the same combined objective (Σ weight × part objective)
+            pass: ruleObjective(champHeld, ctx.rule) >= ruleObjective(seedHeld, ctx.rule),
+            detail: `objective ${ruleObjective(champHeld, ctx.rule).toFixed(4)}${partsNote(champHeld, ctx.rule)} vs seed ${ruleObjective(seedHeld, ctx.rule).toFixed(4)}${partsNote(seedHeld, ctx.rule)}`,
+          }
+        : { pass: scoreMean(champHeld) >= scoreMean(seedHeld), detail: `${scoreMean(champHeld).toFixed(4)} vs seed ${scoreMean(seedHeld).toFixed(4)}` },
     heldout_categories: {
       pass: Object.keys(ch).every((c) => ch[c] >= sh[c] - dropTol),
       detail: Object.keys(ch).map((c) => `${c} ${ch[c].toFixed(2)} vs ${sh[c].toFixed(2)}`).join(", ") || "(no categories)",
@@ -682,39 +1299,104 @@ export async function finalPass(ctx: Context, adoptGuardTol?: number): Promise<F
       pass: devParts.passed,
       detail: `${Object.entries(dev.parts ?? {}).map(([k, v]) => `${k} delta ${v.delta}, lower ${v.lower}`).join("; ")}${devParts.passed ? "" : `: ${devParts.reasons.join("; ")}`}`,
     };
-    heldCmp = compare(champHeld, seedHeld, ctx.rule);
-    const heldParts = partsGate(heldCmp, ctx.rule, "heldout");
-    criteria.heldout_parts = {
-      pass: heldParts.passed,
-      detail: `${Object.entries(heldCmp.parts ?? {}).map(([k, v]) => `${k} delta ${v.delta}, lower ${v.lower}`).join("; ")}${heldParts.passed ? "" : `: ${heldParts.reasons.join("; ")}`}`,
-    };
+    if (heldoutIncomplete) {
+      criteria.heldout_parts = { pass: false, detail: incSummary };
+    } else {
+      heldCmp = compare(champHeld, seedHeld, ctx.rule);
+      const heldParts = partsGate(heldCmp, ctx.rule, "heldout");
+      criteria.heldout_parts = {
+        pass: heldParts.passed,
+        detail: `${Object.entries(heldCmp.parts ?? {}).map(([k, v]) => `${k} delta ${v.delta}, lower ${v.lower}`).join("; ")}${heldParts.passed ? "" : `: ${heldParts.reasons.join("; ")}`}`,
+      };
+    }
   }
   if (ctx.pack.gate) {
     const devGate = ctx.pack.gate(champDev, state.seed.devRuns, { phase: "final", split: "dev", rule: ctx.rule });
-    const heldGate = ctx.pack.gate(champHeld, seedHeld, { phase: "final", split: "heldout", rule: ctx.rule });
+    // Pass raw held-out rows when strictHeldoutParts is active so invalid rows are explicitly caught & reported
+    const heldGate = ctx.pack.gate(
+      ctx.pack.exam.strictHeldoutParts ? champHeldRaw : champHeld,
+      ctx.pack.exam.strictHeldoutParts ? seedHeldRaw : seedHeld,
+      { phase: "final", split: "heldout", rule: ctx.rule },
+    );
     criteria.pack_dev = { pass: devGate.length === 0, detail: devGate.join("; ") || "ok" };
     criteria.pack_heldout = { pass: heldGate.length === 0, detail: heldGate.join("; ") || "ok" };
   }
+  const selectionNotTested = Boolean(voidDispositionSha256);
+  const noPromotedChange = selectionNotTested || state.promotions.length === 0 || state.champion.id === state.seed.id;
+  const finalLabel = selectionNotTested ? VOID_FINAL_LABEL : noPromotedChange ? "no promoted change" : undefined;
+  if (noPromotedChange) {
+    criteria.promoted_candidate = {
+      pass: false,
+      detail: selectionNotTested
+        ? VOID_FINAL_LABEL
+        : "no promoted change (champion === seed); terminal reference measurement only",
+    };
+  }
+  const adopt = !noPromotedChange && !heldoutIncomplete && Object.values(criteria).every((c) => c.pass);
+  const champHeldArm = arm(champHeld, true, "cand");
+  const seedHeldArm = arm(seedHeld, true, "seed");
+  const replicateReport = noPromotedChange
+    ? {
+        champHeldoutObjective: champHeldArm.objective,
+        seedHeldoutObjective: seedHeldArm.objective,
+        replicateSpread:
+          champHeldArm.objective !== null && seedHeldArm.objective !== null
+            ? Math.round((champHeldArm.objective - seedHeldArm.objective) * 1e6) / 1e6
+            : null,
+        headlineLevel:
+          champHeldArm.objective !== null && seedHeldArm.objective !== null
+            ? Math.min(champHeldArm.objective, seedHeldArm.objective)
+            : null,
+        heldoutCriteriaQuoted: false as const,
+      }
+    : undefined;
   const result: FinalResult = {
     rule: { path: rulePath, sha256: createHash("sha256").update(ruleText).digest("hex"), registeredAt },
-    arms: { "champ-dev": arm(champDev), "champ-guard": arm(champGuard), "champ-heldout": arm(champHeld), "seed-heldout": arm(seedHeld) },
+    arms: {
+      "champ-dev": arm(champDev),
+      "champ-guard": arm(champGuard),
+      "champ-heldout": champHeldArm,
+      "seed-heldout": seedHeldArm,
+    },
     criteria,
-    adopt: Object.values(criteria).every((c) => c.pass),
+    adopt,
+    ...(noPromotedChange ? { noPromotedChange: true, label: finalLabel, replicateReport } : {}),
+    ...(selectionNotTested ? { selectionNotTested: true, voidDispositionSha256 } : {}),
+    ...(heldoutIncomplete ? { heldoutIncomplete } : {}),
     ...(hasParts && heldCmp ? { comparisons: { dev, heldout: heldCmp } } : {}),
   };
   await writeJson(finalPath, result);
+  const ledgerPrefix = selectionNotTested
+    ? `${VOID_FINAL_LABEL}; `
+    : noPromotedChange
+      ? "no promoted change; "
+      : "";
+  const statusTags = [finalLabel, incSummary].filter(Boolean).join("; ");
+  // Fable C (rev 3): when noPromotedChange is true, exclude ALL heldout_* / pack_heldout criteria lines
+  // from the lineage-not-adopted ledger summary — name ONLY promoted_candidate and the explicit label!
+  const outcomeSummary = noPromotedChange
+    ? `${ledgerPrefix}adoption failed: promoted_candidate FAIL${incSummary ? ` [${incSummary}]` : ""}`
+    : `adoption ${result.adopt ? "PASSED" : "failed"}${incSummary ? ` [${incSummary}]` : ""}: ` +
+      `${Object.entries(criteria).map(([k, v]) => `${k} ${v.pass ? "ok" : "FAIL"}`).join(", ")}`;
   await tryAppendLedgerEvents(ctx.runDir, [
-    { side: "student", actor: "hegemon", kind: "heldout-evaluated", subject: state.champion.id, summary: `held-out touched once: champion ${state.champion.id} and seed`, generation: state.gen },
+    {
+      side: "student",
+      actor: "hegemon",
+      kind: "heldout-evaluated",
+      subject: state.champion.id,
+      summary: `held-out touched once: champion ${state.champion.id} and seed${statusTags ? ` (${statusTags})` : ""}`,
+      generation: state.gen,
+    },
     {
       side: "student",
       actor: "hegemon",
       kind: result.adopt ? "lineage-adopted" : "lineage-not-adopted",
       subject: state.champion.id,
-      summary: `adoption ${result.adopt ? "PASSED" : "failed"}: ${Object.entries(criteria).map(([k, v]) => `${k} ${v.pass ? "ok" : "FAIL"}`).join(", ")}`,
+      summary: outcomeSummary,
       generation: state.gen,
     },
   ]);
-  ctx.log(`final done: adopt=${result.adopt}`);
+  ctx.log(`final done: adopt=${result.adopt}${statusTags ? ` (${statusTags})` : ""}`);
   return result;
 }
 

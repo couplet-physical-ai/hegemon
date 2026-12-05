@@ -25,6 +25,14 @@ export interface Exam {
    * completeness check (>= 90 % valid) uses it instead of `split length x reps`. Absent = `length x reps` (legacy).
    */
   expected?: Partial<Record<Split, number>>;
+  /**
+   * Optional exact expected held-out cell counts per opaque scenario token for strict parts that cannot use
+   * reduced-denominator headlines (R2-AS4-A1: sealed dynamics 3 strata x 16 reps = 48 cells). When set, `finalPass`
+   * checks exact paired completeness across both held-out arms; if any paired cell is missing or invalid, marks
+   * `final.json` & ledger `"incomplete (n of 48 paired cells)"`, suppresses `K_D` / `OVERALL` headlines, and sets
+   * `adopt: false`. Absent on L1-L13 (zero change to historical lineages).
+   */
+  strictHeldoutParts?: Record<string, Record<string, number>>;
 }
 
 export interface Domain {

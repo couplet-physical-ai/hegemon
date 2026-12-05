@@ -3,6 +3,7 @@ import type { RunScore } from "../core/pack.ts";
 import {
   compare,
   DEFAULT_PROMOTION,
+  assertPairedCompleteness,
   guardGate,
   objective,
   partObjectives,
@@ -203,5 +204,40 @@ describe("objective parts (rule.parts)", () => {
     const c = compare(cand.map((r) => ({ ...r, part: "all" })), champ.map((r) => ({ ...r, part: "all" })), one);
     expect(c.objective).toEqual(a.objective);
     expect(c.parts?.all.lower).toBe(a.objective.lower);
+  });
+});
+
+describe("assertPairedCompleteness strict 3x16 manifest (Gate 6 #2)", () => {
+  const manifest = { "D14-aaaaaaaa": 16, "D14-bbbbbbbb": 16, "D14-cccccccc": 16 };
+  const fullArm = (score = 0.75): RunScore[] =>
+    Object.entries(manifest).flatMap(([sid, reps]) =>
+      Array.from({ length: reps }, (_, rep) => ({ ...run(sid, rep, score), part: "dyn_known" })),
+    );
+
+  it("accepts exact 3x16 valid finite coordinates", () => {
+    expect(() => assertPairedCompleteness(fullArm(0.8), fullArm(0.6), manifest, "dyn_known")).not.toThrow();
+  });
+
+  it("fails closed on missing rep, duplicate rep, extra 17th rep, negative rep, or non-finite/unlawful score", () => {
+    const base = fullArm(0.6);
+    // missing 1 row
+    expect(() => assertPairedCompleteness(base.slice(1), base, manifest, "dyn_known")).toThrow(/missing expected row/);
+    // duplicate row
+    expect(() => assertPairedCompleteness([...base, base[0]], base, manifest, "dyn_known")).toThrow(/duplicate row/);
+    // extra 17th rep (rep = 16 in a 0..15 stratum)
+    const extra17 = [...base, { ...run("D14-aaaaaaaa", 16, 0.9), part: "dyn_known" }];
+    expect(() => assertPairedCompleteness(extra17, base, manifest, "dyn_known")).toThrow(/unexpected\/out-of-range rep 16/);
+    // negative rep
+    const negRep = [...base, { ...run("D14-aaaaaaaa", -1, 0.9), part: "dyn_known" }];
+    expect(() => assertPairedCompleteness(negRep, base, manifest, "dyn_known")).toThrow(/unexpected\/out-of-range rep -1/);
+    // NaN score
+    const nanArm = base.map((r, i) => (i === 5 ? { ...r, score: Number.NaN } : r));
+    expect(() => assertPairedCompleteness(nanArm, base, manifest, "dyn_known")).toThrow(/non-finite or unlawful score/);
+    // Infinity score
+    const infArm = base.map((r, i) => (i === 5 ? { ...r, score: Number.POSITIVE_INFINITY } : r));
+    expect(() => assertPairedCompleteness(infArm, base, manifest, "dyn_known")).toThrow(/non-finite or unlawful score/);
+    // Out-of-range score > 1 or < 0
+    const oorArm = base.map((r, i) => (i === 5 ? { ...r, score: 1.5 } : r));
+    expect(() => assertPairedCompleteness(oorArm, base, manifest, "dyn_known")).toThrow(/non-finite or unlawful score/);
   });
 });

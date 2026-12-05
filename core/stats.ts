@@ -223,8 +223,68 @@ export function partsGate(cmp: Comparison, rule: PromotionRule, split: "dev" | "
 }
 
 /**
+ * Strict manifest completeness, exact-coordinate, and finite-score check (Gate 6 / R2-AS4):
+ * ensures that every expected `(scenarioId, rep)` appears EXACTLY ONCE (valid, with finite lawful score
+ * in [0, 1]) and NO unexpected scenarioId or extra/out-of-range rep (e.g. a 17th rep) appears in either arm
+ * before `compare()` runs, preventing silent 47:47 grading, Map-overwrite collapse, extra-rep dilution, or NaN.
+ */
+export function assertPairedCompleteness(
+  cand: RunScore[],
+  champ: RunScore[],
+  expectedByScenario: Record<string, number>,
+  part?: string,
+): void {
+  const entries = Object.entries(expectedByScenario);
+  if (entries.length === 0) {
+    throw new Error("assertPairedCompleteness: expectedByScenario manifest is empty");
+  }
+  for (const [sid, reps] of entries) {
+    if (!Number.isInteger(reps) || reps <= 0) {
+      throw new Error(`assertPairedCompleteness: invalid expected rep count ${JSON.stringify(reps)} for ${JSON.stringify(sid)}`);
+    }
+  }
+  const check = (rows: RunScore[], who: string) => {
+    const filtered = part ? rows.filter((r) => r.part === part) : rows;
+    const seen = new Set<string>();
+    for (const r of filtered) {
+      if (!(r.scenarioId in expectedByScenario)) {
+        throw new Error(`assertPairedCompleteness (${who}): unexpected scenarioId ${JSON.stringify(r.scenarioId)}`);
+      }
+      const expectedReps = expectedByScenario[r.scenarioId];
+      if (!Number.isInteger(r.rep) || r.rep < 0 || r.rep >= expectedReps) {
+        throw new Error(
+          `assertPairedCompleteness (${who}): unexpected/out-of-range rep ${JSON.stringify(r.rep)} for ${r.scenarioId} (expected 0..${expectedReps - 1})`,
+        );
+      }
+      const k = `${r.scenarioId}#${r.rep}`;
+      if (seen.has(k)) {
+        throw new Error(`assertPairedCompleteness (${who}): duplicate row ${k}`);
+      }
+      if (!r.valid) {
+        throw new Error(`assertPairedCompleteness (${who}): invalid row ${k}`);
+      }
+      if (typeof r.score !== "number" || !Number.isFinite(r.score) || r.score < 0 || r.score > 1) {
+        throw new Error(`assertPairedCompleteness (${who}): non-finite or unlawful score ${String(r.score)} on ${k}`);
+      }
+      seen.add(k);
+    }
+    for (const [sid, reps] of entries) {
+      for (let rep = 0; rep < reps; rep += 1) {
+        const k = `${sid}#${rep}`;
+        if (!seen.has(k)) {
+          throw new Error(`assertPairedCompleteness (${who}): missing expected row ${k}`);
+        }
+      }
+    }
+  };
+  check(cand, "candidate");
+  check(champ, "champion");
+}
+
+/**
  * Paired cells: keep only (scenario, rep) present and valid in both arms, sorted by rep, so index k of a
  * scenario is the same cell in both arms (one statistic over matched cells, the ADOPTION-RULE's pairing).
+ * Fails closed on duplicate `(scenario, rep)` rows within either arm (prevents silent Map overwrite).
  */
 export function pairByRep(
   cs: Map<string, RunScore[]>,
@@ -232,9 +292,20 @@ export function pairByRep(
 ): [Map<string, RunScore[]>, Map<string, RunScore[]>] {
   const a = new Map<string, RunScore[]>();
   const b = new Map<string, RunScore[]>();
+  const indexUnique = (s: string, rows: RunScore[], who: string) => {
+    const m = new Map<number, RunScore>();
+    for (const r of rows) {
+      if (m.has(r.rep)) {
+        throw new Error(`pairByRep (${who}): duplicate (scenarioId, rep) = (${s}, ${r.rep})`);
+      }
+      m.set(r.rep, r);
+    }
+    return m;
+  };
   for (const [s, rows] of cs) {
-    const other = new Map((hs.get(s) ?? []).map((r) => [r.rep, r] as const));
-    const mine = new Map(rows.map((r) => [r.rep, r] as const));
+    const hrows = hs.get(s) ?? [];
+    const mine = indexUnique(s, rows, "candidate");
+    const other = indexUnique(s, hrows, "champion");
     const reps = [...mine.keys()].filter((k) => other.has(k)).sort((x, y) => x - y);
     if (reps.length === 0) continue;
     a.set(s, reps.map((k) => mine.get(k) as RunScore));
