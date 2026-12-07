@@ -613,7 +613,7 @@ function barMet(runs: RunScore[], bar: number, rule?: Context["rule"]): boolean 
 
 export interface FinalResult {
   rule: { path: string; sha256: string; registeredAt: string };
-  arms: Record<string, { score: number; objective: number | null; categories: Record<string, number>; runs: string[]; parts?: Record<string, number | null>; incomplete?: Record<string, { label: string; validPairedCells: number; expectedCells: number; partialMean: number | null }> }>;
+  arms: Record<string, { score: number | null; objective: number | null; categories: Record<string, number> | null; runs: string[]; parts?: Record<string, number | null>; incomplete?: Record<string, { label: string; validPairedCells: number; expectedCells: number; partialMean: number | null }> }>;
   criteria: Record<string, { pass: boolean; detail: string }>;
   adopt: boolean;
   /** R2-AS2 §2: true when a mandatory final ran with zero promotions (champion === seed); adoption is always false. */
@@ -633,7 +633,9 @@ export interface FinalResult {
     heldoutCriteriaQuoted: false;
   };
   /** R2-AS4-A1: present when a strict held-out part (e.g. sealed dynamics 3x16=48) has missing/invalid paired rows. */
-  heldoutIncomplete?: Record<string, { label: string; validPairedCells: number; expectedCells: number; candPartialMean: number | null; seedPartialMean: number | null; reasons: string[] }>;
+  heldoutIncomplete?: Record<string, { label: string; validPairedCells: number; expectedCells: number; candPartialMean: number | null; seedPartialMean: number | null; reasons: string[]; lostByClass?: Record<string, number>; extraRows?: Record<string, number> }>;
+  /** R2-AS4-S1: the final-level apparatus label over every strict part (only with exam.strictHeldoutLabels). */
+  finalIncomplete?: { label: string; validPairedCells: number; expectedCells: number };
   /** Only with rule.parts: the dev and held-out comparisons behind the criteria (each part's delta and lower bound). */
   comparisons?: { dev: Comparison; heldout: Comparison };
 }
@@ -1015,17 +1017,29 @@ function checkStrictHeldoutParts(
   strictParts: Record<string, Record<string, number>> | undefined,
   champHeldRaw: RunScore[],
   seedHeldRaw: RunScore[],
-): Record<string, { label: string; validPairedCells: number; expectedCells: number; candPartialMean: number | null; seedPartialMean: number | null; reasons: string[] }> | undefined {
+  labels?: Record<string, { cells?: string; level?: string }>,
+): Record<string, { label: string; validPairedCells: number; expectedCells: number; candPartialMean: number | null; seedPartialMean: number | null; reasons: string[]; lostByClass?: Record<string, number>; extraRows?: Record<string, number> }> | undefined {
   if (!strictParts || Object.keys(strictParts).length === 0) return undefined;
-  const out: Record<string, { label: string; validPairedCells: number; expectedCells: number; candPartialMean: number | null; seedPartialMean: number | null; reasons: string[] }> = {};
+  const out: Record<string, { label: string; validPairedCells: number; expectedCells: number; candPartialMean: number | null; seedPartialMean: number | null; reasons: string[]; lostByClass?: Record<string, number>; extraRows?: Record<string, number> }> = {};
   for (const [partName, expected] of Object.entries(strictParts)) {
     const expectedCells = Object.values(expected).reduce((s, n) => s + n, 0);
     const reasons: string[] = [];
+    const cls = new Map<string, string>();   // v2: (key) -> class of an invalid row (metrics.invalid_class; absent: apparatus)
+    const worst = (a: string | undefined, b: string) =>
+      a === "learner" || b === "learner" ? "learner" : a === "ambiguous" || b === "ambiguous" ? "ambiguous" : "apparatus";
     const indexArm = (rows: RunScore[], who: string) => {
       const m = new Map<string, number>();
       const seen = new Set<string>();
+      const dup = new Set<string>();
       for (const r of rows) {
         if (r.part !== partName) continue;
+        // R2-AS4-S1 v4 (Fable, gate4-fable "Static completeness v3"): the stage's carrier of a MALFORMED lane row (an
+        // identity of the wrong JSON type: rep 0.75 / true, a token that is not a string) is named as such, never a
+        // duplicate and never a cell (the carrier of an unexpected row keeps its v3 path: out-of-range rep -1)
+        if (!r.valid && (r.metrics as Record<string, unknown> | undefined)?.quarantined === "malformed") {
+          reasons.push(`${who}: malformed lane row ${r.runId}`);
+          continue;
+        }
         if (!(r.scenarioId in expected)) {
           reasons.push(`${who}: unexpected scenarioId ${r.scenarioId}`);
           continue;
@@ -1037,12 +1051,29 @@ function checkStrictHeldoutParts(
         }
         const k = `${r.scenarioId}#${r.rep}`;
         if (seen.has(k)) {
-          reasons.push(`${who}: duplicate row ${k}`);
+          // R2-AS4-S1 v2: a duplicated key is ambiguous, so neither copy is a valid pair (47 of 48, never n of n)
+          if (!dup.has(k)) reasons.push(`${who}: duplicate row ${k}`);
+          dup.add(k);
+          m.delete(k);
           continue;
         }
         seen.add(k);
+        // R2-AS4-S1 v3 (Astra point 2): the stage quarantines a cell whose per-night LANE rows held a duplicate or an
+        // identity conflict (found on the raw rows, before the D27 merge's dictionary): an invalid, ambiguous row that
+        // names its cause, so the label says "1 duplicate row" / "1 conflicting row" (never a complete n of n)
+        const q = (r.metrics as Record<string, unknown> | undefined)?.quarantined;
+        if (!r.valid && (q === "duplicate" || q === "conflicting")) {
+          reasons.push(`${who}: ${q} row ${k} (lane rows)`);
+          cls.set(k, "ambiguous");
+          continue;
+        }
         if (!r.valid) {
           reasons.push(`${who}: invalid row ${k}`);
+          const c = (r.metrics as Record<string, unknown> | undefined)?.invalid_class;
+          // v3 (Fable): on the labelled static path an absent or unknown class is AMBIGUOUS (unknown is never
+          // apparatus; the stage always writes the class). The unlabelled A1 dynamics path keeps absent = apparatus.
+          const known = c === "apparatus" || c === "ambiguous" || c === "learner";
+          cls.set(k, worst(cls.get(k), known ? (c as string) : labels ? "ambiguous" : "apparatus"));
           continue;
         }
         if (typeof r.score !== "number" || !Number.isFinite(r.score) || r.score < 0 || r.score > 1) {
@@ -1074,12 +1105,35 @@ function checkStrictHeldoutParts(
     }
     const validPairedCells = cVals.length;
     if (reasons.length > 0 || validPairedCells !== expectedCells) {
+      // v2: every lost cell under its class (an invalid row: its metrics.invalid_class, absent = apparatus as in v1; a
+      // missing row: apparatus, R2-AS4-A1; a duplicated or unlawful one: ambiguous), and the rows that are no cell at
+      // all named in the label (Fable point 5)
+      const lostByClass: Record<string, number> = { apparatus: 0, ambiguous: 0, learner: 0 };
+      for (const [sid, reps] of Object.entries(expected)) {
+        for (let rep = 0; rep < reps; rep += 1) {
+          const k = `${sid}#${rep}`;
+          if (cm.has(k) && sm.has(k)) continue;
+          const missing = reasons.some((x) => x.endsWith(`: missing row ${k}`));
+          const w = cls.has(k) ? (cls.get(k) as string) : missing ? "apparatus" : "ambiguous";
+          lostByClass[w] += 1;
+        }
+      }
+      const extraRows: Record<string, number> = {
+        conflicting: reasons.filter((x) => x.includes(": conflicting row ")).length,
+        duplicate: reasons.filter((x) => x.includes(": duplicate row ")).length,
+        malformed: reasons.filter((x) => x.includes(": malformed lane row ")).length,
+        unexpected: reasons.filter((x) => x.includes(": unexpected")).length,
+      };
+      const extraText = Object.entries(extraRows).filter(([, n]) => n > 0).map(([w, n]) => `${n} ${w} row${n === 1 ? "" : "s"}`).join(", ");
       out[partName] = {
-        label: `incomplete (${validPairedCells} of ${expectedCells} paired cells)`,
+        label: `incomplete (${validPairedCells} of ${expectedCells} ${labels?.[partName]?.cells ?? "paired cells"}${extraText ? `; ${extraText}` : ""})`,
+        lostByClass,
+        extraRows,
         validPairedCells,
         expectedCells,
-        candPartialMean: cVals.length ? cVals.reduce((a, b) => a + b, 0) / cVals.length : null,
-        seedPartialMean: sVals.length ? sVals.reduce((a, b) => a + b, 0) / sVals.length : null,
+        // R2-AS4-S1 v2 (overseer ruling b): an incomplete final carries no per-arm average of its valid held-out rows
+        candPartialMean: null,
+        seedPartialMean: null,
         reasons,
       };
     }
@@ -1221,26 +1275,55 @@ export async function finalPass(
   const seedHeldRaw = await evaluateArm(ctx, state.seed, "heldout", "final-seed-heldout", "final");
   const champHeld = valid(champHeldRaw);
   const seedHeld = valid(seedHeldRaw);
-  const heldoutIncomplete = checkStrictHeldoutParts(ctx.pack.exam.strictHeldoutParts, champHeldRaw, seedHeldRaw);
+  const heldoutIncomplete = checkStrictHeldoutParts(ctx.pack.exam.strictHeldoutParts, champHeldRaw, seedHeldRaw,
+    ctx.pack.exam.strictHeldoutLabels);
+  // R2-AS4-S1 (Fable, gate4-fable 44f62817 point 2): one final-level label over every strict part, apparatus by
+  // definition (an invalid or missing row is an apparatus fact; a valid low score is never "incomplete")
+  const finalIncomplete = heldoutIncomplete && ctx.pack.exam.strictHeldoutLabels
+    ? (() => {
+        const sp = ctx.pack.exam.strictHeldoutParts ?? {};
+        const expectedCells = Object.values(sp).reduce((s, m) => s + Object.values(m).reduce((a, b) => a + b, 0), 0);
+        const lost = Object.values(heldoutIncomplete).reduce((s, i) => s + (i.expectedCells - i.validPairedCells), 0);
+        const validPairedCells = expectedCells - lost;
+        const sum = (k: "lostByClass" | "extraRows", w: string) =>
+          Object.values(heldoutIncomplete).reduce((s, i) => s + (i[k]?.[w] ?? 0), 0);
+        const amb = sum("lostByClass", "ambiguous");
+        const lrn = sum("lostByClass", "learner");
+        const extra = (["conflicting", "duplicate", "malformed", "unexpected"] as const).map((w) => [w, sum("extraRows", w)] as const).filter(([, n]) => n > 0)
+          .map(([w, n]) => `${n} ${w} row${n === 1 ? "" : "s"}`).join(", ");
+        // v1 wording when every lost cell is apparatus-class; else each class named (overseer, Dec 7)
+        const words = amb || lrn || extra
+          ? ([["apparatus", sum("lostByClass", "apparatus")], ["ambiguous", amb], ["learner-caused", lrn]] as const)
+              .filter(([, n]) => n > 0).map(([w, n]) => `${w} ${n}`).join(", ")
+          : "apparatus";
+        return { label: `NOT ADOPTED: final incomplete (${validPairedCells} of ${expectedCells} paired cells${extra ? `; ${extra}` : ""})${words ? `, ${words}` : ""}`,
+          validPairedCells, expectedCells };
+      })()
+    : undefined;
   const hasParts = Object.keys(ctx.rule.parts ?? {}).length > 0;
   const arm = (runs: RunScore[], isHeldout = false, who: "cand" | "seed" = "cand") => {
     const rawParts = hasParts ? partObjectives(runs, ctx.rule) : undefined;
     if (isHeldout && heldoutIncomplete) {
       const sanitizedParts: Record<string, number | null> | undefined = rawParts ? { ...rawParts } : undefined;
       const incMeta: Record<string, { label: string; validPairedCells: number; expectedCells: number; partialMean: number | null }> = {};
+      // R2-AS4-S1 v3 (Astra, motion c160ae82 "the part values ... are null"): on the labelled static path EVERY
+      // held-out part value of EVERY held-out arm is null when the final is incomplete, not only the incomplete part's
+      // (a complete first-time part of an incomplete final is still an average of a final that does not count). The
+      // unlabelled strict path (R2-AS4-A1 dynamics) keeps nulling only the incomplete part, as before.
+      if (sanitizedParts && ctx.pack.exam.strictHeldoutLabels) for (const k of Object.keys(sanitizedParts)) sanitizedParts[k] = null;
       for (const [pName, info] of Object.entries(heldoutIncomplete)) {
         if (sanitizedParts && pName in sanitizedParts) sanitizedParts[pName] = null;
         incMeta[pName] = {
           label: info.label,
           validPairedCells: info.validPairedCells,
           expectedCells: info.expectedCells,
-          partialMean: who === "cand" ? info.candPartialMean : info.seedPartialMean,
+          partialMean: null,
         };
       }
       return {
-        score: scoreMean(runs),
+        score: null,   // R2-AS4-S1 v2 (overseer ruling b): no per-arm average over the valid rows of an incomplete final
         objective: null,
-        categories: categoryMeans(runs),
+        categories: null,
         runs: runs.map((r) => r.runId),
         ...(sanitizedParts ? { parts: sanitizedParts } : {}),
         incomplete: incMeta,
@@ -1263,9 +1346,8 @@ export async function finalPass(
   const incSummary = heldoutIncomplete
     ? Object.entries(heldoutIncomplete)
         .map(([p, info]) => {
-          const cv = info.candPartialMean !== null ? info.candPartialMean.toFixed(4) : "N/A";
-          const sv = info.seedPartialMean !== null ? info.seedPartialMean.toFixed(4) : "N/A";
-          return `${p}: ${info.label} (n-cell values cand ${cv} vs seed ${sv}; NOT K_D level)`;
+          const level = ctx.pack.exam.strictHeldoutLabels?.[p]?.level;
+          return `${p}: ${info.label} (n-cell values withheld; ${level ? `NOT the ${level} level` : "NOT K_D level"})`;
         })
         .join("; ")
     : "";
@@ -1286,7 +1368,9 @@ export async function finalPass(
             detail: `objective ${ruleObjective(champHeld, ctx.rule).toFixed(4)}${partsNote(champHeld, ctx.rule)} vs seed ${ruleObjective(seedHeld, ctx.rule).toFixed(4)}${partsNote(seedHeld, ctx.rule)}`,
           }
         : { pass: scoreMean(champHeld) >= scoreMean(seedHeld), detail: `${scoreMean(champHeld).toFixed(4)} vs seed ${scoreMean(seedHeld).toFixed(4)}` },
-    heldout_categories: {
+    heldout_categories: heldoutIncomplete
+      ? { pass: false, detail: "not evaluated: final incomplete" }   // R2-AS4-S1 v2: no number, never a pass
+      : {
       pass: Object.keys(ch).every((c) => ch[c] >= sh[c] - dropTol),
       detail: Object.keys(ch).map((c) => `${c} ${ch[c].toFixed(2)} vs ${sh[c].toFixed(2)}`).join(", ") || "(no categories)",
     },
@@ -1360,9 +1444,11 @@ export async function finalPass(
     },
     criteria,
     adopt,
-    ...(noPromotedChange ? { noPromotedChange: true, label: finalLabel, replicateReport } : {}),
+    // R2-AS4-A1 item 3 / R2-AS4-S1: the final without promotion (or after a void) gains "incomplete" in its label
+    ...(noPromotedChange ? { noPromotedChange: true, label: heldoutIncomplete ? `${finalLabel}, incomplete` : finalLabel, replicateReport } : {}),
     ...(selectionNotTested ? { selectionNotTested: true, voidDispositionSha256 } : {}),
     ...(heldoutIncomplete ? { heldoutIncomplete } : {}),
+    ...(finalIncomplete ? { finalIncomplete } : {}),
     ...(hasParts && heldCmp ? { comparisons: { dev, heldout: heldCmp } } : {}),
   };
   await writeJson(finalPath, result);
@@ -1371,12 +1457,12 @@ export async function finalPass(
     : noPromotedChange
       ? "no promoted change; "
       : "";
-  const statusTags = [finalLabel, incSummary].filter(Boolean).join("; ");
+  const statusTags = [finalLabel, finalIncomplete?.label, incSummary].filter(Boolean).join("; ");
   // Fable C (rev 3): when noPromotedChange is true, exclude ALL heldout_* / pack_heldout criteria lines
   // from the lineage-not-adopted ledger summary — name ONLY promoted_candidate and the explicit label!
   const outcomeSummary = noPromotedChange
-    ? `${ledgerPrefix}adoption failed: promoted_candidate FAIL${incSummary ? ` [${incSummary}]` : ""}`
-    : `adoption ${result.adopt ? "PASSED" : "failed"}${incSummary ? ` [${incSummary}]` : ""}: ` +
+    ? `${ledgerPrefix}adoption failed: promoted_candidate FAIL${incSummary ? ` [${finalIncomplete ? `${finalIncomplete.label}; ` : ""}${incSummary}]` : ""}`
+    : `adoption ${result.adopt ? "PASSED" : "failed"}${incSummary ? ` [${finalIncomplete ? `${finalIncomplete.label}; ` : ""}${incSummary}]` : ""}: ` +
       `${Object.entries(criteria).map(([k, v]) => `${k} ${v.pass ? "ok" : "FAIL"}`).join(", ")}`;
   await tryAppendLedgerEvents(ctx.runDir, [
     {

@@ -33,6 +33,12 @@ export interface Exam {
    * `adopt: false`. Absent on L1-L13 (zero change to historical lineages).
    */
   strictHeldoutParts?: Record<string, Record<string, number>>;
+  /**
+   * Optional wording per strict part (R2-AS4-S1, a static-only lineage's sealed static parts): `cells` is the label's
+   * noun ("incomplete (n of 48 paired static cells)") and `level` the name the n-cell values are never called
+   * ("NOT the K (static known) level"). Absent: "paired cells" and "K_D", exactly as before (R2-AS4-A1).
+   */
+  strictHeldoutLabels?: Record<string, { cells?: string; level?: string }>;
 }
 
 export interface Domain {
